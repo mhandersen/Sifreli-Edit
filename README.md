@@ -9,9 +9,10 @@ A fast, offline, encrypted Windows desktop text editor built with **Rust + Tauri
 ---
 
 ## Security & Encryption
-- **Authenticated Encryption:** AES-256-GCM (random 96-bit nonce per save) for both document text and optional per-file metadata (File Info & Archive metadata).
-- **Key Derivation:** Argon2id with configurable strength presets under **Settings → Security** — **Standard** (`64 MiB`, `3` iterations, `4` lanes — default), **High** (`128 MiB`, `4` iterations), or **Paranoid** (`256 MiB`, `6` iterations), with a random 128-bit salt per save.
-- **In-Memory Protection:** Master Password and per-tab passwords are held strictly in Rust `Zeroizing<String>` memory (never stored in JavaScript) and wiped immediately on lock.
+- **Authenticated Encryption (`.sifr` v2):** AES-256-GCM with full-header Associated Authenticated Data (binding format version, KDF parameters, cipher, and metadata presence) and distinct random 96-bit nonces per save for both document text and optional per-file metadata (File Info & Archive metadata).
+- **Key Derivation:** Argon2id with configurable strength presets under **Settings → Security** — **Standard** (`64 MiB`, `3` iterations, `4` lanes — default), **High** (`128 MiB`, `4` iterations), or **Paranoid** (`256 MiB`, `6` iterations), with a random 128-bit salt per save and strict KDF/envelope bounds.
+- **Windows DPAPI & In-Memory Protection:** The Master Password verifier is sealed at rest in `settings.json` using **Windows DPAPI** (`CryptProtectData` with app-specific entropy) and redacted over IPC. Master Password and per-tab passwords are held strictly in Rust `Zeroizing<String>` memory (never stored in JavaScript), backed by serialized progressive-backoff unlock throttling, backend-enforced lock state, and immediate memory/DOM wipe on lock.
+- **OS & File-System Hardening:** Atomic writes (`O_EXCL` + `sync_all`), strict local-disk path validation blocking UNC/SMB paths, symlinks, NTFS ADS, reserved device names, and executable/script extensions, plus Windows DLL search-order hardening (`LOAD_LIBRARY_SEARCH_SYSTEM32`), crash-dump suppression, least-privilege Tauri capabilities, and a strict Content Security Policy.
 - **100% Offline:** Zero network permissions, zero telemetry, zero cloud sync.
 
 ## Key Features
