@@ -132,17 +132,14 @@ impl FileMetadata {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SifrEnvelope {
     magic: String,
     version: u32,
     kdf: String,
-    #[serde(default = "default_iterations")]
     iterations: u32,
-    #[serde(default = "default_lanes")]
     lanes: u32,
-    #[serde(default = "default_memory_cost")]
     memory_cost: u32,
-    #[serde(default = "default_cipher")]
     cipher: String,
     salt: String,
     nonce: String,
@@ -161,9 +158,6 @@ fn default_lanes() -> u32 {
 }
 fn default_memory_cost() -> u32 {
     ARGON2_MEMORY_COST
-}
-fn default_cipher() -> String {
-    CIPHER_NAME.to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,6 +219,11 @@ pub fn encrypt_file_with_params(
     password: &str,
     kdf: KdfParams,
 ) -> Result<Vec<u8>, CryptoError> {
+    if password.is_empty() {
+        return Err(CryptoError::Internal(
+            "Encryption password cannot be empty.".into(),
+        ));
+    }
     let mut salt = [0u8; SALT_SIZE];
     let mut nonce_bytes = [0u8; NONCE_SIZE];
     let mut rng = rand::thread_rng();
@@ -349,14 +348,11 @@ pub fn extract_kdf_params(raw_bytes: &[u8]) -> Option<KdfParams> {
     })
 }
 
-pub fn decrypt_text(raw_bytes: &[u8], password: &str) -> Result<String, CryptoError> {
+pub fn decrypt_text(raw_bytes: &[u8], password: &str) -> Result<Zeroizing<String>, CryptoError> {
     decrypt_file(raw_bytes, password).map(|(text, _)| text)
 }
 
-pub fn decrypt_file(
-    raw_bytes: &[u8],
-    password: &str,
-) -> Result<(String, FileMetadata), CryptoError> {
+fn parse_and_validate_envelope(raw_bytes: &[u8]) -> Result<(SifrEnvelope, Vec<u8>, Vec<u8>), CryptoError> {
     let env: SifrEnvelope = serde_json::from_slice(raw_bytes)
         .map_err(|_| CryptoError::CorruptedFile("Invalid JSON structure.".into()))?;
 
@@ -401,9 +397,6 @@ pub fn decrypt_file(
     let nonce_bytes = BASE64
         .decode(&env.nonce)
         .map_err(|_| CryptoError::CorruptedFile("Invalid nonce base64.".into()))?;
-    let ciphertext = BASE64
-        .decode(&env.ciphertext)
-        .map_err(|_| CryptoError::CorruptedFile("Invalid ciphertext base64.".into()))?;
 
     if salt.len() != SALT_SIZE
         || nonce_bytes.len() != NONCE_SIZE
@@ -415,6 +408,18 @@ pub fn decrypt_file(
             "Invalid salt, nonce, or KDF parameters.".into(),
         ));
     }
+
+    Ok((env, salt, nonce_bytes))
+}
+
+pub fn decrypt_file(
+    raw_bytes: &[u8],
+    password: &str,
+) -> Result<(Zeroizing<String>, FileMetadata), CryptoError> {
+    let (env, salt, nonce_bytes) = parse_and_validate_envelope(raw_bytes)?;
+    let ciphertext = BASE64
+        .decode(&env.ciphertext)
+        .map_err(|_| CryptoError::CorruptedFile("Invalid ciphertext base64.".into()))?;
 
     let has_meta = env.meta_nonce.is_some() && env.meta_ciphertext.is_some();
     let kdf_params = KdfParams {
@@ -430,20 +435,27 @@ pub fn decrypt_file(
         .map_err(|e| CryptoError::Internal(format!("AES key init failed: {e}")))?;
     let nonce = Nonce::from_slice(&nonce_bytes);
 
-    let plaintext_bytes = Zeroizing::new(
-        cipher
-            .decrypt(
-                nonce,
-                Payload {
-                    msg: ciphertext.as_ref(),
-                    aad: &body_aad,
-                },
-            )
-            .map_err(|_| CryptoError::WrongPassword)?,
-    );
+    let raw_plain = cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ciphertext.as_ref(),
+                aad: &body_aad,
+            },
+        )
+        .map_err(|_| CryptoError::WrongPassword)?;
 
-    let text = String::from_utf8(plaintext_bytes.to_vec())
-        .map_err(|_| CryptoError::CorruptedFile("Decrypted content is not valid UTF-8.".into()))?;
+    // Move Vec<u8> directly into Zeroizing<String> without intermediate copies;
+    // on invalid UTF-8, wrap the rejected bytes in Zeroizing so they are wiped immediately.
+    let text = match String::from_utf8(raw_plain) {
+        Ok(s) => Zeroizing::new(s),
+        Err(e) => {
+            let _wipe = Zeroizing::new(e.into_bytes());
+            return Err(CryptoError::CorruptedFile(
+                "Decrypted content is not valid UTF-8.".into(),
+            ));
+        }
+    };
 
     let metadata = match (env.meta_nonce.as_deref(), env.meta_ciphertext.as_deref()) {
         (Some(mn_b64), Some(mc_b64)) => {
@@ -477,7 +489,78 @@ pub fn decrypt_file(
     Ok((text, metadata))
 }
 
+/// Decrypts and authenticates only the `FileMetadata` of a `.sifr` file without
+/// allocating or leaving the potentially large body plaintext in heap memory.
+pub fn decrypt_metadata_only(
+    raw_bytes: &[u8],
+    password: &str,
+) -> Result<FileMetadata, CryptoError> {
+    let (env, salt, nonce_bytes) = parse_and_validate_envelope(raw_bytes)?;
+    let has_meta = env.meta_nonce.is_some() && env.meta_ciphertext.is_some();
+    let kdf_params = KdfParams {
+        memory_cost: env.memory_cost,
+        iterations: env.iterations,
+        lanes: env.lanes,
+    };
+
+    let key = derive_key(password, &salt, env.iterations, env.lanes, env.memory_cost)?;
+    let cipher = Aes256Gcm::new_from_slice(&*key)
+        .map_err(|e| CryptoError::Internal(format!("AES key init failed: {e}")))?;
+
+    if let (Some(mn_b64), Some(mc_b64)) = (env.meta_nonce.as_deref(), env.meta_ciphertext.as_deref())
+    {
+        let mn_bytes = BASE64
+            .decode(mn_b64)
+            .map_err(|_| CryptoError::CorruptedFile("Invalid metadata nonce base64.".into()))?;
+        let mc_bytes = BASE64
+            .decode(mc_b64)
+            .map_err(|_| CryptoError::CorruptedFile("Invalid metadata ciphertext base64.".into()))?;
+        if mn_bytes.len() != NONCE_SIZE {
+            return Err(CryptoError::CorruptedFile("Invalid metadata nonce size.".into()));
+        }
+        let meta_aad = build_meta_aad(&env.kdf, &env.cipher, kdf_params);
+        let m_nonce = Nonce::from_slice(&mn_bytes);
+        let m_plain = Zeroizing::new(
+            cipher
+                .decrypt(
+                    m_nonce,
+                    Payload {
+                        msg: mc_bytes.as_ref(),
+                        aad: &meta_aad,
+                    },
+                )
+                .map_err(|_| CryptoError::WrongPassword)?,
+        );
+        return serde_json::from_slice::<FileMetadata>(&m_plain)
+            .map_err(|_| CryptoError::CorruptedFile("Invalid encrypted metadata JSON.".into()));
+    }
+
+    // No metadata attached: verify password against body ciphertext into a Zeroizing buffer
+    let ciphertext = BASE64
+        .decode(&env.ciphertext)
+        .map_err(|_| CryptoError::CorruptedFile("Invalid ciphertext base64.".into()))?;
+    let body_aad = build_body_aad(&env.kdf, &env.cipher, kdf_params, has_meta);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let _verified = Zeroizing::new(
+        cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: ciphertext.as_ref(),
+                    aad: &body_aad,
+                },
+            )
+            .map_err(|_| CryptoError::WrongPassword)?,
+    );
+    Ok(FileMetadata::default())
+}
+
 pub fn create_master_verifier(password: &str) -> Result<MasterVerifier, CryptoError> {
+    if password.is_empty() {
+        return Err(CryptoError::Internal(
+            "Master Password cannot be empty.".into(),
+        ));
+    }
     let mut salt = [0u8; SALT_SIZE];
     rand::thread_rng().fill_bytes(&mut salt);
     let digest = derive_key(
@@ -534,8 +617,8 @@ mod tests {
         let c2 = encrypt_text(msg, pw).expect("encrypt c2");
         assert_ne!(c1, c2, "fresh salt & nonce must differ");
         assert!(is_sifr_payload(&c1));
-        assert_eq!(decrypt_text(&c1, pw).expect("decrypt c1"), msg);
-        assert_eq!(decrypt_text(&c2, pw).expect("decrypt c2"), msg);
+        assert_eq!(decrypt_text(&c1, pw).expect("decrypt c1").as_str(), msg);
+        assert_eq!(decrypt_text(&c2, pw).expect("decrypt c2").as_str(), msg);
     }
 
     #[test]
@@ -554,8 +637,12 @@ mod tests {
         assert!(!raw_str.contains("servers"), "tags must be encrypted");
 
         let (text, decoded_meta) = decrypt_file(&raw, "SecretPw!2026").expect("decrypt");
-        assert_eq!(text, "Body text here");
+        assert_eq!(text.as_str(), "Body text here");
         assert_eq!(decoded_meta, meta);
+        assert_eq!(
+            decrypt_metadata_only(&raw, "SecretPw!2026").expect("meta only"),
+            meta
+        );
     }
 
     #[test]
@@ -578,7 +665,7 @@ mod tests {
         let env: SifrEnvelope = serde_json::from_slice(&raw).unwrap();
         assert_eq!(env.memory_cost, 128 * 1024);
         assert_eq!(env.iterations, 4);
-        assert_eq!(decrypt_text(&raw, "pw").unwrap(), "High tier secret");
+        assert_eq!(decrypt_text(&raw, "pw").unwrap().as_str(), "High tier secret");
     }
 
     #[test]
@@ -656,5 +743,14 @@ mod tests {
             decrypt_file(&swapped_bytes, "StrongPw!"),
             Err(CryptoError::WrongPassword)
         );
+
+        // 3. Inject unknown extra JSON field -> deny_unknown_fields must reject envelope
+        let mut extra_field: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        extra_field["injected_unauthenticated"] = serde_json::json!("evil");
+        let extra_bytes = serde_json::to_vec(&extra_field).unwrap();
+        assert!(matches!(
+            decrypt_file(&extra_bytes, "StrongPw!"),
+            Err(CryptoError::CorruptedFile(_))
+        ));
     }
 }

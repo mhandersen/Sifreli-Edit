@@ -155,9 +155,17 @@ class SifreliApp {
     this.toolbar.setVisible(this.settings.show_toolbar !== false);
 
     this.lockScreen = new LockScreen(this.lockOverlayEl, () => {
+      const cur = this.activeTab();
+      if (cur) {
+        this.suppressingDirty = true;
+        this.editor.setState(cur.editorState, this.isArchivedTab(cur));
+        this.suppressingDirty = false;
+        this.applyEditorFont();
+      }
       this.masterUnlocked = true;
       this.lastActivityMs = Date.now();
       this.updateStatusBar();
+      this.updateRulerAndIndicator();
       this.editor.focus();
     });
 
@@ -2494,11 +2502,21 @@ class SifreliApp {
     this.closeAllMenus();
     this.findReplacePanel.hide();
     this.findInFilesPanel.hide();
-    // Dismiss any open modal dialogs and remove any hidden print iframe
+    // Dismiss any open modal dialogs (even nested ones) and remove any hidden print iframe
     document.getElementById("sifreliPrintFrame")?.remove();
-    document
-      .querySelectorAll<HTMLButtonElement>(".modal-backdrop .modal-close")
-      .forEach((btn) => btn.click());
+    for (let pass = 0; pass < 3; pass++) {
+      const closeBtns = document.querySelectorAll<HTMLButtonElement>(
+        ".modal-backdrop .modal-close"
+      );
+      if (closeBtns.length === 0) break;
+      closeBtns.forEach((btn) => btn.click());
+    }
+    // Unmount active document text from live CodeMirror DOM while locked
+    this.saveActiveStateToTab();
+    this.suppressingDirty = true;
+    this.editor.setState(this.editor.createState("", true), true);
+    this.suppressingDirty = false;
+
     await invoke("cmd_lock_master");
     this.masterUnlocked = false;
     this.updateStatusBar();

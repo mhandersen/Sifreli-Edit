@@ -17,7 +17,10 @@ export function showMarkerListDialog(
     dlg.style.width = "520px";
 
     dlg.innerHTML = `
-      <div class="modal-header"><span class="modal-title">Marker List</span></div>
+      <div class="modal-header">
+        <span class="modal-title">Marker List</span>
+        <button type="button" class="modal-close ml-x" title="Close">✕</button>
+      </div>
       <div class="modal-body" style="display:flex;gap:12px">
         <div class="compact-list ml-list" tabindex="0" style="flex:1;height:260px"></div>
         <div style="display:flex;flex-direction:column;gap:8px;width:105px">
@@ -81,6 +84,9 @@ export function showMarkerListDialog(
     };
     document.addEventListener("keydown", onKey);
 
+    dlg.querySelector(".ml-x")!.addEventListener("click", () => {
+      finish({ selectedLine: null, clearAll: false });
+    });
     dlg.querySelector(".ml-goto")!.addEventListener("click", () => {
       if (selectedIdx >= 0) {
         finish({ selectedLine: markers[selectedIdx].line, clearAll: false });

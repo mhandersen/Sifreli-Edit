@@ -263,7 +263,10 @@ function showConfirmYesNo(title: string, message: string): Promise<boolean> {
     dlg.className = "modal-dialog";
     dlg.style.width = "440px";
     dlg.innerHTML = `
-      <div class="modal-header"><span class="modal-title"></span></div>
+      <div class="modal-header">
+        <span class="modal-title"></span>
+        <button type="button" class="modal-close yn-x" title="Close">✕</button>
+      </div>
       <div class="modal-body"><p class="modal-prompt"></p></div>
       <div class="modal-footer">
         <button type="button" class="btn btn-no">No</button>
@@ -284,6 +287,7 @@ function showConfirmYesNo(title: string, message: string): Promise<boolean> {
       if (e.key === "Escape") finish(false);
     };
     document.addEventListener("keydown", onKey);
+    dlg.querySelector(".yn-x")!.addEventListener("click", () => finish(false));
     dlg.querySelector(".btn-no")!.addEventListener("click", () => finish(false));
     dlg.querySelector(".btn-yes")!.addEventListener("click", () => finish(true));
     (dlg.querySelector(".btn-no") as HTMLButtonElement).focus();

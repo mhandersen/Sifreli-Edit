@@ -11,7 +11,10 @@ export function showGoToLineDialog(
     dlg.style.width = "340px";
 
     dlg.innerHTML = `
-      <div class="modal-header"><span class="modal-title">Go to Line</span></div>
+      <div class="modal-header">
+        <span class="modal-title">Go to Line</span>
+        <button type="button" class="modal-close goto-x" title="Close">✕</button>
+      </div>
       <div class="modal-body">
         <div class="form-row">
           <label class="form-label" style="width:auto">Line number (1 - ${maxLine}):</label>
@@ -56,6 +59,7 @@ export function showGoToLineDialog(
     };
     document.addEventListener("keydown", onKey);
 
+    dlg.querySelector(".goto-x")!.addEventListener("click", () => finish(null));
     dlg.querySelector(".btn-cancel")!.addEventListener("click", () => finish(null));
     dlg.querySelector(".btn-go")!.addEventListener("click", submit);
 

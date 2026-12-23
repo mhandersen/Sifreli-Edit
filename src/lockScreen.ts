@@ -11,6 +11,7 @@ export class LockScreen {
   private readonly pwInput: HTMLInputElement;
   private readonly errorEl: HTMLDivElement;
   private readonly unlockBtn: HTMLButtonElement;
+  private readonly toggleBtn: HTMLButtonElement;
   private active = false;
   private rainEnabled = true;
   private rafId: number | null = null;
@@ -43,14 +44,28 @@ export class LockScreen {
     this.pwInput = this.overlay.querySelector(".lock-pw") as HTMLInputElement;
     this.errorEl = this.overlay.querySelector(".lock-error") as HTMLDivElement;
     this.unlockBtn = this.overlay.querySelector(".lock-unlock") as HTMLButtonElement;
-    const toggleBtn = this.overlay.querySelector(".lock-toggle") as HTMLButtonElement;
+    this.toggleBtn = this.overlay.querySelector(".lock-toggle") as HTMLButtonElement;
 
-    toggleBtn.addEventListener("click", () => {
+    this.toggleBtn.addEventListener("click", () => {
       const hidden = this.pwInput.type === "password";
       this.pwInput.type = hidden ? "text" : "password";
-      toggleBtn.textContent = hidden ? "Hide" : "Show";
+      this.toggleBtn.textContent = hidden ? "Hide" : "Show";
       this.pwInput.focus();
     });
+
+    // Capture-phase window guard: block any keyboard events outside #lockOverlay while locked
+    window.addEventListener(
+      "keydown",
+      (e) => {
+        if (!this.active) return;
+        if (!this.overlay.contains(e.target as Node)) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          this.pwInput.focus();
+        }
+      },
+      true
+    );
 
     this.overlay.addEventListener("keydown", (e) => {
       e.stopPropagation();
@@ -82,6 +97,7 @@ export class LockScreen {
     this.active = true;
     this.pwInput.value = "";
     this.pwInput.type = "password";
+    this.toggleBtn.textContent = "Show";
     this.errorEl.textContent = "";
     this.overlay.classList.remove("hidden");
     document.getElementById("app")?.classList.add("locked-hidden");
@@ -100,6 +116,8 @@ export class LockScreen {
     this.active = false;
     this.stopRain();
     this.pwInput.value = "";
+    this.pwInput.type = "password";
+    this.toggleBtn.textContent = "Show";
     this.errorEl.textContent = "";
     this.overlay.classList.add("hidden");
     document.getElementById("app")?.classList.remove("locked-hidden");
@@ -114,12 +132,13 @@ export class LockScreen {
       return;
     }
     this.unlockBtn.disabled = true;
+    this.pwInput.focus();
     this.errorEl.textContent = "";
     try {
       const ok = await invoke<boolean>("cmd_unlock_master", {
         password: pw,
-        verifier: this.verifier,
       });
+      this.pwInput.value = "";
       if (ok) {
         this.unlock();
       } else {

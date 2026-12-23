@@ -1,12 +1,13 @@
 //! Folder-wide search across plaintext `.txt` and Master-Password `.sifr` files.
 
-use std::fs;
 use std::path::Path;
 
 use serde::Serialize;
 use walkdir::WalkDir;
+use zeroize::Zeroizing;
 
 use crate::crypto::{self, FileMetadata};
+use crate::file_ops;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FolderSearchHit {
@@ -117,6 +118,7 @@ pub fn search_folder_blocking(
     if !root.is_dir() {
         return Err(format!("Folder does not exist: {folder}"));
     }
+    let _ = file_ops::ensure_canonical_local_dir(root)?;
     if query.is_empty() {
         return Ok(FolderSearchResult {
             hits: Vec::new(),
@@ -159,28 +161,33 @@ pub fn search_folder_blocking(
             continue;
         }
 
-        let Ok(raw) = fs::read(path) else {
+        let Ok(raw_vec) = file_ops::read_file_capped(path, MAX_SEARCH_FILE_BYTES) else {
             continue;
         };
+        let raw = Zeroizing::new(raw_vec);
 
-        let (text, metadata) = if ext == "sifr" || crypto::is_sifr_payload(&raw) {
-            if let Some(mpw) = master_password {
-                match crypto::decrypt_file(&raw, mpw) {
-                    Ok(pair) => pair,
-                    Err(_) => {
-                        skipped_locked += 1;
-                        continue;
+        let (text, metadata): (Zeroizing<String>, FileMetadata) =
+            if ext == "sifr" || crypto::is_sifr_payload(&raw) {
+                if let Some(mpw) = master_password {
+                    match crypto::decrypt_file(&raw, mpw) {
+                        Ok(pair) => pair,
+                        Err(_) => {
+                            skipped_locked += 1;
+                            continue;
+                        }
                     }
+                } else {
+                    skipped_locked += 1;
+                    continue;
                 }
             } else {
-                skipped_locked += 1;
-                continue;
-            }
-        } else {
-            let txt = String::from_utf8(raw)
-                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-            (txt, FileMetadata::default())
-        };
+                let txt = std::str::from_utf8(&raw)
+                    .map(|s| Zeroizing::new(s.to_string()))
+                    .unwrap_or_else(|_| {
+                        Zeroizing::new(String::from_utf8_lossy(&raw).into_owned())
+                    });
+                (txt, FileMetadata::default())
+            };
 
         let mut file_hit_count = 0usize;
         let path_str = path.to_string_lossy().into_owned();

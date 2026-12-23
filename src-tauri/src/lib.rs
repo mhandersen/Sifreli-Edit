@@ -6,6 +6,7 @@ pub mod settings;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::State;
@@ -26,8 +27,12 @@ pub struct AppState {
     pub tab_passwords: Mutex<HashMap<String, Zeroizing<String>>>,
     /// Backend-enforced lock state.
     pub locked: Mutex<bool>,
+    /// Serializes Master Password verification calls so parallel IPC cannot bypass backoff or OOM.
+    pub unlock_gate: tauri::async_runtime::Mutex<()>,
     /// Consecutive failed unlock attempts for progressive throttling.
     pub failed_unlocks: Mutex<u32>,
+    /// Earliest timestamp when the next Master Password verification may start.
+    pub next_unlock_at: Mutex<Option<Instant>>,
     /// File paths passed via command line at launch.
     pub cli_files: Mutex<Vec<String>>,
 }
@@ -42,7 +47,9 @@ impl Default for AppState {
             master_password: Mutex::new(None),
             tab_passwords: Mutex::new(HashMap::new()),
             locked: Mutex::new(false),
+            unlock_gate: tauri::async_runtime::Mutex::new(()),
             failed_unlocks: Mutex::new(0),
+            next_unlock_at: Mutex::new(None),
             cli_files: Mutex::new(cli_files),
         }
     }
@@ -57,6 +64,56 @@ fn ensure_unlocked(state: &State<'_, AppState>) -> Result<(), String> {
         return Err("Editor is locked.".to_string());
     }
     Ok(())
+}
+
+async fn enforce_unlock_cooldown(state: &State<'_, AppState>) -> Result<(), String> {
+    let wait_dur = {
+        let guard = state
+            .next_unlock_at
+            .lock()
+            .map_err(|_| "State lock poisoned".to_string())?;
+        guard.and_then(|until| {
+            let now = Instant::now();
+            if until > now {
+                Some(until - now)
+            } else {
+                None
+            }
+        })
+    };
+    if let Some(dur) = wait_dur {
+        tauri::async_runtime::spawn_blocking(move || std::thread::sleep(dur))
+            .await
+            .map_err(|e| format!("Task join error: {e}"))?;
+    }
+    Ok(())
+}
+
+fn record_failed_unlock(state: &State<'_, AppState>) -> Result<(), String> {
+    let fails = {
+        let mut f = state
+            .failed_unlocks
+            .lock()
+            .map_err(|_| "State lock poisoned".to_string())?;
+        *f = f.saturating_add(1);
+        *f
+    };
+    let delay_ms = (u64::from(fails) * 500).min(5_000);
+    let mut next = state
+        .next_unlock_at
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?;
+    *next = Some(Instant::now() + Duration::from_millis(delay_ms));
+    Ok(())
+}
+
+fn reset_failed_unlocks(state: &State<'_, AppState>) {
+    if let Ok(mut f) = state.failed_unlocks.lock() {
+        *f = 0;
+    }
+    if let Ok(mut next) = state.next_unlock_at.lock() {
+        *next = None;
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -148,15 +205,12 @@ fn cmd_export_settings(
 fn cmd_import_settings(path: String, state: State<'_, AppState>) -> Result<AppSettings, String> {
     ensure_unlocked(&state)?;
     const MAX_SETTINGS_IMPORT_BYTES: u64 = 1024 * 1024; // 1 MiB
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() > MAX_SETTINGS_IMPORT_BYTES {
-            return Err("Settings file is too large (max 1 MiB).".to_string());
-        }
-    }
-    let raw = std::fs::read_to_string(&path)
+    let raw_bytes = file_ops::read_file_capped(Path::new(&path), MAX_SETTINGS_IMPORT_BYTES)
         .map_err(|e| format!("Failed to read settings file: {e}"))?;
+    let raw = std::str::from_utf8(&raw_bytes)
+        .map_err(|e| format!("Settings file is not valid UTF-8: {e}"))?;
     let val: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|e| format!("Invalid JSON file: {e}"))?;
+        serde_json::from_str(raw).map_err(|e| format!("Invalid JSON file: {e}"))?;
     if !val.is_object() {
         return Err("Invalid settings file: expected a JSON object.".to_string());
     }
@@ -187,12 +241,13 @@ fn cmd_import_settings(path: String, state: State<'_, AppState>) -> Result<AppSe
 }
 
 #[tauri::command]
-fn cmd_get_cli_files(state: State<'_, AppState>) -> Vec<String> {
-    state
+fn cmd_get_cli_files(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    ensure_unlocked(&state)?;
+    Ok(state
         .cli_files
         .lock()
         .map(|mut g| std::mem::take(&mut *g))
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
 #[tauri::command]
@@ -223,9 +278,13 @@ async fn cmd_set_master_password(
     state: State<'_, AppState>,
 ) -> Result<MasterVerifier, String> {
     ensure_unlocked(&state)?;
-    if password.is_empty() {
+    let pw = Zeroizing::new(password);
+    if pw.is_empty() {
         return Err("Master Password cannot be empty.".to_string());
     }
+
+    let _gate = state.unlock_gate.lock().await;
+    enforce_unlock_cooldown(&state).await?;
 
     // If a Master Password is already configured, verify the current password first
     let mut existing_settings = settings::load_settings();
@@ -241,25 +300,11 @@ async fn cmd_set_master_password(
         .map_err(|e| format!("Task join error: {e}"))?;
 
         if !valid {
-            let fails = {
-                let mut f = state
-                    .failed_unlocks
-                    .lock()
-                    .map_err(|_| "State lock poisoned".to_string())?;
-                *f = f.saturating_add(1);
-                *f
-            };
-            let delay_ms = (u64::from(fails) * 500).min(5_000);
-            tauri::async_runtime::spawn_blocking(move || {
-                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-            })
-            .await
-            .map_err(|e| format!("Task join error: {e}"))?;
+            record_failed_unlock(&state)?;
             return Err("Incorrect current Master Password.".to_string());
         }
     }
 
-    let pw = Zeroizing::new(password);
     let pw_clone = pw.clone();
     let verifier = tauri::async_runtime::spawn_blocking(move || {
         crypto::create_master_verifier(&pw_clone).map_err(|e| e.to_string())
@@ -275,9 +320,7 @@ async fn cmd_set_master_password(
         .lock()
         .map_err(|_| "State lock poisoned".to_string())?;
     *guard = Some(pw);
-    if let Ok(mut f) = state.failed_unlocks.lock() {
-        *f = 0;
-    }
+    reset_failed_unlocks(&state);
     Ok(verifier)
 }
 
@@ -286,11 +329,14 @@ async fn cmd_unlock_master(
     password: String,
     state: State<'_, AppState>,
 ) -> Result<bool, String> {
+    let candidate = Zeroizing::new(password);
+    let _gate = state.unlock_gate.lock().await;
+    enforce_unlock_cooldown(&state).await?;
+
     let verifier = settings::load_settings().master_password_verifier;
     let Some(v) = verifier else {
         return Ok(false);
     };
-    let candidate = Zeroizing::new(password);
     let candidate_clone = candidate.clone();
     let ok = tauri::async_runtime::spawn_blocking(move || {
         crypto::verify_master_password(&candidate_clone, &v)
@@ -304,27 +350,12 @@ async fn cmd_unlock_master(
             .lock()
             .map_err(|_| "State lock poisoned".to_string())?;
         *guard = Some(candidate);
-        if let Ok(mut f) = state.failed_unlocks.lock() {
-            *f = 0;
-        }
+        reset_failed_unlocks(&state);
         if let Ok(mut l) = state.locked.lock() {
             *l = false;
         }
     } else {
-        let fails = {
-            let mut f = state
-                .failed_unlocks
-                .lock()
-                .map_err(|_| "State lock poisoned".to_string())?;
-            *f = f.saturating_add(1);
-            *f
-        };
-        let delay_ms = (u64::from(fails) * 500).min(5_000);
-        tauri::async_runtime::spawn_blocking(move || {
-            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-        })
-        .await
-        .map_err(|e| format!("Task join error: {e}"))?;
+        record_failed_unlock(&state)?;
     }
     Ok(ok)
 }
@@ -352,19 +383,22 @@ fn cmd_lock_master(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn cmd_clear_tab_password(tab_id: String, state: State<'_, AppState>) {
+fn cmd_clear_tab_password(tab_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    ensure_unlocked(&state)?;
     if let Ok(mut map) = state.tab_passwords.lock() {
         map.remove(&tab_id);
     }
+    Ok(())
 }
 
 #[tauri::command]
-fn cmd_has_tab_password(tab_id: String, state: State<'_, AppState>) -> bool {
-    state
+fn cmd_has_tab_password(tab_id: String, state: State<'_, AppState>) -> Result<bool, String> {
+    ensure_unlocked(&state)?;
+    Ok(state
         .tab_passwords
         .lock()
         .map(|m| m.contains_key(&tab_id))
-        .unwrap_or(false)
+        .unwrap_or(false))
 }
 
 #[tauri::command]
@@ -432,6 +466,7 @@ async fn cmd_save_file(
     state: State<'_, AppState>,
 ) -> Result<SaveFileResponse, String> {
     ensure_unlocked(&state)?;
+    let content = Zeroizing::new(content);
     let resolved_pw: Option<Zeroizing<String>> = if !encrypted {
         None
     } else if let Some(pw) = password {
@@ -502,6 +537,7 @@ async fn cmd_archive_file(
     state: State<'_, AppState>,
 ) -> Result<ArchiveFileResponse, String> {
     ensure_unlocked(&state)?;
+    let content = Zeroizing::new(content);
     let resolved_pw: Option<Zeroizing<String>> = if !encrypted {
         None
     } else if let Some(pw) = password {
@@ -640,7 +676,12 @@ fn cmd_format_now(kind: String) -> String {
 }
 
 #[tauri::command]
-fn cmd_set_always_on_top(window: tauri::WebviewWindow, always_on_top: bool) -> Result<(), String> {
+fn cmd_set_always_on_top(
+    window: tauri::WebviewWindow,
+    always_on_top: bool,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    ensure_unlocked(&state)?;
     window
         .set_always_on_top(always_on_top)
         .map_err(|e| format!("Failed to update always-on-top: {e}"))

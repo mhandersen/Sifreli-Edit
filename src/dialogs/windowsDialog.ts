@@ -40,7 +40,10 @@ export function showWindowsDialog(
     dlg.style.width = "840px";
 
     dlg.innerHTML = `
-      <div class="modal-header"><span class="modal-title win-title">Windows</span></div>
+      <div class="modal-header">
+        <span class="modal-title win-title">Windows</span>
+        <button type="button" class="modal-close win-x" title="Close">✕</button>
+      </div>
       <div class="modal-body" style="display:flex;gap:12px">
         <div class="win-table-wrap">
           <table class="win-table">
@@ -247,6 +250,7 @@ export function showWindowsDialog(
       refresh(false);
     });
 
+    dlg.querySelector(".win-x")!.addEventListener("click", finish);
     dlg.querySelector(".win-ok")!.addEventListener("click", () => {
       callbacks.onApplyOrder(rows.map((r) => r.tabId));
       finish();

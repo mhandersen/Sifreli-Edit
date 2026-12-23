@@ -1,8 +1,8 @@
 //! Async file I/O, encrypted open/save, and CLI file helpers.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Component, Path, PathBuf};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rand::RngCore;
@@ -11,56 +11,216 @@ use zeroize::Zeroizing;
 
 use crate::crypto::{self, CryptoError, FileMetadata};
 
-const MAX_OPEN_FILE_BYTES: u64 = 50 * 1024 * 1024; // 50 MiB
-const MAX_SCAN_FILE_BYTES: u64 = 25 * 1024 * 1024; // 25 MiB
+pub const MAX_OPEN_FILE_BYTES: u64 = 50 * 1024 * 1024; // 50 MiB
+pub const MAX_SCAN_FILE_BYTES: u64 = 25 * 1024 * 1024; // 25 MiB
 
-/// Rejects UNC paths (preventing outbound SMB/NTLM leaks), device paths,
-/// relative/traversal paths (`..`), and overwriting Sifreli's own `settings.json`.
-pub fn is_safe_restore_path(path_str: &str) -> bool {
-    let trimmed = path_str.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
-        return false;
-    }
-    let p = Path::new(trimmed);
-    if !p.is_absolute() {
-        return false;
-    }
-    for comp in p.components() {
-        if matches!(comp, Component::ParentDir) {
-            return false;
-        }
-    }
-    let settings_p = crate::settings::settings_path();
-    if p.to_string_lossy()
-        .eq_ignore_ascii_case(&settings_p.to_string_lossy())
-    {
-        return false;
-    }
-    true
+fn is_win32_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim();
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
-/// Validates a local folder path for Backup / Archive / Working Folder (blocks UNC/SMB & `..`).
-pub fn is_safe_local_dir(dir_str: &str) -> bool {
-    let trimmed = dir_str.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+/// Strictly validates a local disk path (`A:\...`..`Z:\...`), blocking all UNC
+/// variants (`\\server\share`, `\/server\share`, `\??\UNC\...`, `\\?\UNC\...`),
+/// device namespaces (`\\.\...`), drive-relative paths (`C:foo`), `.` / `..`
+/// segments, NTFS Alternate Data Streams (`file.sifr:ads`), and Win32 reserved
+/// device names (`CON`, `NUL`, `COM1`, etc.).
+fn has_strict_local_disk_components(path_str: &str, require_leaf: bool) -> bool {
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| (c as u32) < 0x20) {
         return false;
     }
     let p = Path::new(trimmed);
-    if !p.is_absolute() {
-        return false;
-    }
-    for comp in p.components() {
-        if matches!(comp, Component::ParentDir) {
+    let mut comps = p.components();
+
+    #[cfg(windows)]
+    {
+        match comps.next() {
+            Some(Component::Prefix(pref)) if matches!(pref.kind(), Prefix::Disk(_)) => {}
+            _ => return false,
+        }
+        if !matches!(comps.next(), Some(Component::RootDir)) {
             return false;
         }
     }
-    true
+
+    #[cfg(not(windows))]
+    {
+        if !matches!(comps.next(), Some(Component::RootDir)) {
+            return false;
+        }
+    }
+
+    let mut normal_count = 0usize;
+    for comp in comps {
+        match comp {
+            Component::Normal(seg) => {
+                let Some(s) = seg.to_str() else {
+                    return false;
+                };
+                if s.is_empty()
+                    || s.ends_with('.')
+                    || s.ends_with(' ')
+                    || s.chars().any(|c| matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*'))
+                    || is_win32_reserved_device_name(s)
+                {
+                    return false;
+                }
+                normal_count += 1;
+            }
+            // Reject CurDir (.), ParentDir (..), or any unexpected prefix/root
+            _ => return false,
+        }
+    }
+
+    !require_leaf || normal_count >= 1
+}
+
+/// Verifies that an existing directory's canonicalized target still resides on a
+/// local disk drive (blocking NTFS directory junctions / symlinks that redirect
+/// to a remote UNC share).
+pub fn ensure_canonical_local_dir(dir: &Path) -> Result<PathBuf, String> {
+    let canon = fs::canonicalize(dir)
+        .map_err(|e| format!("Could not resolve directory '{}': {e}", dir.display()))?;
+    #[cfg(windows)]
+    {
+        let mut comps = canon.components();
+        match comps.next() {
+            Some(Component::Prefix(pref))
+                if matches!(pref.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) => {}
+            _ => {
+                return Err(
+                    "Directory resolves to a remote/UNC or device namespace (blocked).".to_string()
+                );
+            }
+        }
+    }
+    Ok(canon)
+}
+
+/// True if `path` resolves to Sifreli Edit's own `settings.json` (regardless of
+/// `/` vs `\` separators, `.` segments, symlinks/junctions, or 8.3 short names).
+pub fn resolves_to_settings_file(path: &Path) -> bool {
+    let settings_p = crate::settings::settings_path();
+
+    // 1. Normalized component-by-component case-insensitive check
+    let norm_comps = |p: &Path| -> Vec<String> {
+        p.components()
+            .filter(|c| !matches!(c, Component::CurDir))
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect()
+    };
+    if norm_comps(path) == norm_comps(&settings_p) {
+        return true;
+    }
+
+    // 2. Canonicalized parent + case-insensitive filename check
+    if let (Some(p_parent), Some(p_name), Some(s_parent), Some(s_name)) = (
+        path.parent(),
+        path.file_name(),
+        settings_p.parent(),
+        settings_p.file_name(),
+    ) {
+        let p_parent_eff = if p_parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            p_parent
+        };
+        if p_name
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&s_name.to_string_lossy())
+        {
+            if let (Ok(cp), Ok(cs)) = (
+                fs::canonicalize(p_parent_eff),
+                fs::canonicalize(s_parent),
+            ) {
+                if cp
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&cs.to_string_lossy())
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// Reads at most `max_bytes` from `path` on a single opened handle (`Read::take`),
+/// rejecting symbolic links and eliminating metadata-to-read TOCTOU size races.
+pub fn read_file_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let sym_meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(format!(
+            "Refusing to read symbolic link '{}'.",
+            path.display()
+        ));
+    }
+    if !sym_meta.is_file() {
+        return Err(format!("'{}' is not a regular file.", path.display()));
+    }
+    if sym_meta.len() > max_bytes {
+        return Err(format!(
+            "File exceeds maximum supported size ({} MiB).",
+            max_bytes / (1024 * 1024)
+        ));
+    }
+
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let cap_hint = usize::try_from(sym_meta.len()).unwrap_or(0).min(1024 * 1024);
+    let mut buf = Vec::with_capacity(cap_hint);
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if (buf.len() as u64) > max_bytes {
+        let _wipe = Zeroizing::new(buf);
+        return Err(format!(
+            "File exceeds maximum supported size ({} MiB).",
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    Ok(buf)
+}
+
+/// Rejects UNC paths (including mixed-slash `\/server\share`), device paths,
+/// relative/traversal/ADS paths, and overwriting Sifreli's own `settings.json`.
+pub fn is_safe_restore_path(path_str: &str) -> bool {
+    if !has_strict_local_disk_components(path_str, true) {
+        return false;
+    }
+    let p = Path::new(path_str.trim());
+    !resolves_to_settings_file(p)
+}
+
+/// Validates a local folder path for Backup / Archive / Working / Search Folder.
+pub fn is_safe_local_dir(dir_str: &str) -> bool {
+    has_strict_local_disk_components(dir_str, false)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -148,10 +308,21 @@ pub enum OpenFileResponse {
     Error { path: String, message: String },
 }
 
-/// Atomically writes `bytes` to `path` by creating a unique sibling temp file
-/// with `create_new(true)` (`O_EXCL`), syncing it, and renaming it over `path`.
-/// Refuses to overwrite if `path` itself is a symbolic link.
+/// Atomically writes `bytes` to `path` (for user/document/export files),
+/// blocking `settings.json` overwrites, symbolic links, and remote/UNC directory junctions.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    atomic_write_impl(path, bytes, false)
+}
+
+/// Atomically writes `settings.json` itself (only called by `settings::save_settings`).
+pub(crate) fn atomic_write_settings(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    atomic_write_impl(path, bytes, true)
+}
+
+fn atomic_write_impl(path: &Path, bytes: &[u8], allow_settings_file: bool) -> Result<(), String> {
+    if !allow_settings_file && resolves_to_settings_file(path) {
+        return Err("Refusing to overwrite Sifreli Edit's settings.json.".to_string());
+    }
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(format!(
@@ -165,6 +336,8 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    // Verify parent does not redirect through an NTFS junction/symlink to a UNC share
+    let _ = ensure_canonical_local_dir(parent)?;
     let fname = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -213,23 +386,12 @@ pub fn open_file_blocking(
     master_password: Option<&str>,
 ) -> OpenFileResponse {
     let path = Path::new(path_str);
-    if let Ok(meta) = fs::metadata(path) {
-        if meta.len() > MAX_OPEN_FILE_BYTES {
-            return OpenFileResponse::Error {
-                path: path_str.to_string(),
-                message: format!(
-                    "File exceeds maximum supported size ({} MiB).",
-                    MAX_OPEN_FILE_BYTES / (1024 * 1024)
-                ),
-            };
-        }
-    }
-    let raw = match fs::read(path) {
-        Ok(b) => b,
+    let raw = match read_file_capped(path, MAX_OPEN_FILE_BYTES) {
+        Ok(b) => Zeroizing::new(b),
         Err(e) => {
             return OpenFileResponse::Error {
                 path: path_str.to_string(),
-                message: e.to_string(),
+                message: e,
             }
         }
     };
@@ -243,8 +405,9 @@ pub fn open_file_blocking(
         || crypto::is_sifr_payload(&raw);
 
     if !is_sifr {
-        let content = String::from_utf8(raw)
-            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        let content = std::str::from_utf8(&raw)
+            .map(|s| s.to_string())
+            .unwrap_or_else(|_| String::from_utf8_lossy(&raw).into_owned());
         return OpenFileResponse::Ok {
             path: path_str.to_string(),
             content,
@@ -260,7 +423,7 @@ pub fn open_file_blocking(
         return match crypto::decrypt_file(&raw, pw) {
             Ok((content, metadata)) => OpenFileResponse::Ok {
                 path: path_str.to_string(),
-                content,
+                content: (*content).clone(),
                 is_encrypted: true,
                 used_master: false,
                 mtime,
@@ -283,7 +446,7 @@ pub fn open_file_blocking(
         return match crypto::decrypt_file(&raw, mpw) {
             Ok((content, metadata)) => OpenFileResponse::Ok {
                 path: path_str.to_string(),
-                content,
+                content: (*content).clone(),
                 is_encrypted: true,
                 used_master: true,
                 mtime,
@@ -340,15 +503,12 @@ fn write_backup_file(
     let dest_dir = Path::new(folder);
     fs::create_dir_all(dest_dir)
         .map_err(|e| format!("Could not access backup folder '{folder}': {e}"))?;
+    let canon_dir = ensure_canonical_local_dir(dest_dir)?;
 
     let backup_path = build_backup_path(source_path, folder, suffix)?;
 
     // Avoid redundantly overwriting if the backup resolves to the exact same file
-    if let (Ok(canon_src), Ok(canon_dir), Some(fname)) = (
-        fs::canonicalize(source_path),
-        fs::canonicalize(dest_dir),
-        backup_path.file_name(),
-    ) {
+    if let (Ok(canon_src), Some(fname)) = (fs::canonicalize(source_path), backup_path.file_name()) {
         let canon_dest = canon_dir.join(fname);
         if canon_src == canon_dest {
             return Ok(());
@@ -429,12 +589,12 @@ pub fn archive_file_blocking(
     let dest_dir = Path::new(folder_trimmed);
     fs::create_dir_all(dest_dir)
         .map_err(|e| format!("Could not access archive folder '{folder_trimmed}': {e}"))?;
+    let canon_dir = ensure_canonical_local_dir(dest_dir)?;
 
     let dest_path = dest_dir.join(file_name);
 
     // Prevent archiving onto the exact same file path
-    if let (Ok(canon_src), Ok(canon_dir)) = (fs::canonicalize(source_path), fs::canonicalize(dest_dir))
-    {
+    if let Ok(canon_src) = fs::canonicalize(source_path) {
         if canon_src == canon_dir.join(file_name) {
             return Err("This file is already located in the archive folder.".to_string());
         }
@@ -471,9 +631,14 @@ pub fn archive_file_blocking(
     atomic_write(&dest_path, &bytes)
         .map_err(|e| format!("Could not write archived file '{}': {e}", dest_path.display()))?;
 
-    if move_file && source_path.is_file() {
-        fs::remove_file(source_path)
-            .map_err(|e| format!("Archived file was written, but could not remove original: {e}"))?;
+    if move_file {
+        if let Ok(sym) = fs::symlink_metadata(source_path) {
+            if !sym.file_type().is_symlink() && sym.is_file() {
+                fs::remove_file(source_path).map_err(|e| {
+                    format!("Archived file was written, but could not remove original: {e}")
+                })?;
+            }
+        }
     }
 
     Ok(ArchiveFileResponse::Archived {
@@ -497,6 +662,7 @@ pub fn list_archived_files_blocking(
     if !dir.is_dir() {
         return Ok(Vec::new());
     }
+    let _ = ensure_canonical_local_dir(dir)?;
 
     let mut entries = Vec::new();
     let rd = fs::read_dir(dir)
@@ -532,12 +698,14 @@ pub fn list_archived_files_blocking(
             .to_string();
         let path_str = path.to_string_lossy().into_owned();
 
-        let raw = fs::read(&path).unwrap_or_default();
+        let Ok(raw) = read_file_capped(&path, MAX_SCAN_FILE_BYTES) else {
+            continue;
+        };
         let is_sifr = ext == "sifr" || crypto::is_sifr_payload(&raw);
 
         if is_sifr {
             if let Some(mpw) = master_password {
-                if let Ok((_, fm)) = crypto::decrypt_file(&raw, mpw) {
+                if let Ok(fm) = crypto::decrypt_metadata_only(&raw, mpw) {
                     entries.push(ArchivedFileEntry {
                         path: path_str,
                         file_name,
@@ -593,16 +761,10 @@ pub fn unarchive_file_blocking(
     overwrite: bool,
 ) -> Result<UnarchiveFileResponse, String> {
     let archive_path = Path::new(archive_path_str);
-    if let Ok(sym_meta) = fs::symlink_metadata(archive_path) {
-        if sym_meta.file_type().is_symlink() {
-            return Err("Refusing to unarchive a symbolic link.".to_string());
-        }
-        if sym_meta.len() > MAX_OPEN_FILE_BYTES {
-            return Err("Archived file exceeds maximum supported size.".to_string());
-        }
-    }
-    let raw = fs::read(archive_path)
-        .map_err(|e| format!("Could not read archived file: {e}"))?;
+    let raw = Zeroizing::new(
+        read_file_capped(archive_path, MAX_OPEN_FILE_BYTES)
+            .map_err(|e| format!("Could not read archived file: {e}"))?,
+    );
 
     let is_sifr = archive_path
         .extension()
@@ -618,7 +780,7 @@ pub fn unarchive_file_blocking(
     };
 
     let (content, mut metadata, used_password): (
-        String,
+        Zeroizing<String>,
         FileMetadata,
         Option<Zeroizing<String>>,
     ) = if is_sifr {
@@ -650,8 +812,9 @@ pub fn unarchive_file_blocking(
             });
         }
     } else {
-        let c = String::from_utf8(raw)
-            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        let c = std::str::from_utf8(&raw)
+            .map(|s| Zeroizing::new(s.to_string()))
+            .unwrap_or_else(|_| Zeroizing::new(String::from_utf8_lossy(&raw).into_owned()));
         (c, FileMetadata::default(), None)
     };
 
@@ -692,6 +855,7 @@ pub fn unarchive_file_blocking(
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Could not create target folder '{}': {e}", parent.display()))?;
+            let _ = ensure_canonical_local_dir(parent)?;
         }
     }
 
@@ -713,7 +877,13 @@ pub fn unarchive_file_blocking(
     atomic_write(target_path, &bytes)
         .map_err(|e| format!("Could not write restored file '{}': {e}", target_path.display()))?;
 
-    let _ = fs::remove_file(archive_path);
+    fs::remove_file(archive_path).map_err(|e| {
+        format!(
+            "File was restored to '{}', but could not remove archived copy '{}': {e}",
+            target_path.display(),
+            archive_path.display()
+        )
+    })?;
 
     Ok(UnarchiveFileResponse::Unarchived {
         restored_path: target_str,
@@ -1066,9 +1236,26 @@ mod tests {
             other => panic!("Expected NeedTargetPath for UNC path, got {other:?}"),
         }
 
-        // 2. Traversal path (..) -> must also be rejected
+        // 2. Traversal, mixed-slash UNC, NT namespace, ADS, reserved devices & settings.json -> all rejected
         assert!(!is_safe_restore_path(r"C:\Work\..\Windows\evil.sifr"));
+        assert!(!is_safe_restore_path(r"C:\Work\.\evil.sifr"));
         assert!(!is_safe_restore_path(r"\\server\share\file.sifr"));
+        assert!(!is_safe_restore_path(r"\/server\share\file.sifr"));
+        assert!(!is_safe_restore_path(r"/\server/share/file.sifr"));
+        assert!(!is_safe_restore_path(r"\??\UNC\server\share\file.sifr"));
+        assert!(!is_safe_restore_path(r"\\.\PhysicalDrive0"));
+        assert!(!is_safe_restore_path(r"C:relative_file.sifr"));
+        assert!(!is_safe_restore_path(r"C:\Work\notes.sifr:hidden_ads"));
+        assert!(!is_safe_restore_path(r"C:\Work\CON.sifr"));
+        assert!(!is_safe_restore_path(r"C:\Work\NUL"));
+        assert!(!is_safe_local_dir(r"\/server\share"));
+        assert!(!is_safe_local_dir(r"\??\UNC\server\share"));
+
+        let sp = crate::settings::settings_path();
+        let sp_fwd = sp.to_string_lossy().replace('\\', "/");
+        assert!(!is_safe_restore_path(&sp.to_string_lossy()));
+        assert!(!is_safe_restore_path(&sp_fwd));
+        assert!(atomic_write(&sp, b"{}").is_err());
 
         // 3. Restoring with safe override preserves High KDF params (128 MiB, 4 iter)
         let restored = base.join("restored.sifr");

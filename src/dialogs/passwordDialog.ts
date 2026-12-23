@@ -126,6 +126,8 @@ export function showPasswordDialog(
     }
 
     const done = (result: PasswordDialogResult) => {
+      pwdInput.value = "";
+      if (confirmInput) confirmInput.value = "";
       window.removeEventListener("keydown", onKey);
       backdrop.remove();
       resolve(result);
