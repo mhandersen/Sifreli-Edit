@@ -17,11 +17,12 @@
         "height": 700,
         "minWidth": 640,
         "minHeight": 420,
-        "resizable": true
+        "resizable": true,
+        "additionalBrowserArgs": "--disable-breakpad --disable-crash-reporter --disable-features=Translate"
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+      "csp": "default-src 'self'; script-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     }
   },
   "bundle": {
@@ -33,6 +34,11 @@
     ],
     "publisher": "Zorkytech Inc",
     "copyright": "Copyright © 2026 Michael Holm Andersen (Zorkytech Inc)",
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    },
     "fileAssociations": [
       {
         "ext": ["sifr"],

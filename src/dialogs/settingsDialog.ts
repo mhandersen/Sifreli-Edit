@@ -1,6 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { THEMES, THEME_LABELS, normalizeThemeId, type ThemePalette } from "../themes";
+import {
+  THEMES,
+  THEME_LABELS,
+  normalizeThemeId,
+  sanitizeHexColor,
+  type ThemePalette,
+} from "../themes";
 import type { AppSettings, MasterVerifier } from "../types";
 import { showMessageDialog } from "./confirmDialog";
 import { showPasswordDialog } from "./passwordDialog";
@@ -363,7 +369,7 @@ export function showSettingsDialog(
         const bcTransVal = contentEl.querySelector(".vs-bctrans-val") as HTMLSpanElement;
 
         bcCb.checked = Boolean(draft.block_cursor);
-        bcColor.value = draft.block_cursor_color || "#14B8A6";
+        bcColor.value = sanitizeHexColor(draft.block_cursor_color, "#14B8A6");
         bcHex.textContent = bcColor.value.toUpperCase();
         bcTrans.value = String(transVal);
         bcTransVal.textContent = `${transVal} (${pctLabel(transVal)})`;
@@ -391,14 +397,16 @@ export function showSettingsDialog(
 
         tbCb.checked = draft.show_toolbar !== false;
         const syncTbOverrideUi = () => {
-          const hasOverride = Boolean((draft.toolbar_icon_color || "").trim());
+          const validTbColor = sanitizeHexColor(draft.toolbar_icon_color, "");
+          const hasOverride = validTbColor.length > 0;
           tbOverrideCb.checked = hasOverride;
           tbColor.disabled = !hasOverride;
           tbOpts.style.opacity = hasOverride ? "1" : "0.5";
           if (hasOverride) {
-            tbColor.value = draft.toolbar_icon_color;
-            tbHex.textContent = draft.toolbar_icon_color.toUpperCase();
+            tbColor.value = validTbColor;
+            tbHex.textContent = validTbColor.toUpperCase();
           } else {
+            draft.toolbar_icon_color = "";
             tbColor.value = THEMES[currentThemeId()]?.text ?? "#E6EAF0";
             tbHex.textContent = "(Using skin colors)";
           }
@@ -442,7 +450,11 @@ export function showSettingsDialog(
 
         const renderColorEditor = () => {
           const area = COLOR_AREAS[selectedColorIdx];
-          editorBox.innerHTML = `<div class="settings-group-title">${area.label}</div>`;
+          editorBox.innerHTML = "";
+          const groupTitle = document.createElement("div");
+          groupTitle.className = "settings-group-title";
+          groupTitle.textContent = area.label;
+          editorBox.appendChild(groupTitle);
 
           const addSwatch = (
             title: string,
@@ -451,18 +463,37 @@ export function showSettingsDialog(
             if (!key) return;
             const row = document.createElement("div");
             row.className = "form-row";
-            const currentVal = overrides[key] || basePalette[key];
-            const isDefault = !overrides[key];
+            const validOverride = sanitizeHexColor(overrides[key], "");
+            if (!validOverride && overrides[key]) {
+              delete overrides[key];
+            }
+            const currentVal = validOverride || basePalette[key];
+            const isDefault = !validOverride;
 
-            row.innerHTML = `
-              <label class="form-label" style="width:95px">${title}:</label>
-              <input type="color" class="color-picker sw-pick" value="${currentVal}" />
-              <span class="muted-line sw-hex" style="width:72px">${currentVal.toUpperCase()}</span>
-              <label class="cb-label"><input type="checkbox" class="sw-def" ${isDefault ? "checked" : ""} /> Default</label>
-            `;
-            const pick = row.querySelector(".sw-pick") as HTMLInputElement;
-            const hexSpan = row.querySelector(".sw-hex") as HTMLSpanElement;
-            const defCb = row.querySelector(".sw-def") as HTMLInputElement;
+            const lbl = document.createElement("label");
+            lbl.className = "form-label";
+            lbl.style.width = "95px";
+            lbl.textContent = `${title}:`;
+
+            const pick = document.createElement("input");
+            pick.type = "color";
+            pick.className = "color-picker sw-pick";
+            pick.value = currentVal;
+
+            const hexSpan = document.createElement("span");
+            hexSpan.className = "muted-line sw-hex";
+            hexSpan.style.width = "72px";
+            hexSpan.textContent = currentVal.toUpperCase();
+
+            const cbLabel = document.createElement("label");
+            cbLabel.className = "cb-label";
+            const defCb = document.createElement("input");
+            defCb.type = "checkbox";
+            defCb.className = "sw-def";
+            defCb.checked = isDefault;
+            cbLabel.append(defCb, document.createTextNode(" Default"));
+
+            row.append(lbl, pick, hexSpan, cbLabel);
 
             pick.addEventListener("input", () => {
               const val = pick.value.toUpperCase();

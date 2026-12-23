@@ -4,12 +4,12 @@
   "description": "Default capabilities for Sifreli Edit (zero network permissions)",
   "windows": ["main"],
   "permissions": [
-    "core:default",
+    "core:event:default",
     "core:window:allow-close",
-    "core:window:allow-destroy",
     "core:window:allow-set-title",
     "core:webview:allow-print",
-    "dialog:default",
+    "dialog:allow-open",
+    "dialog:allow-save",
     {
       "identifier": "opener:allow-open-url",
       "allow": [

@@ -25,6 +25,8 @@ pub struct AppState {
     pub master_password: Mutex<Option<Zeroizing<String>>>,
     /// Per-tab encryption passwords held strictly in Rust memory (keyed by tab_id) and wiped on lock.
     pub tab_passwords: Mutex<HashMap<String, Zeroizing<String>>>,
+    /// Verified local file paths currently associated with open editor tabs (keyed by tab_id).
+    pub open_tab_paths: Mutex<HashMap<String, String>>,
     /// Backend-enforced lock state.
     pub locked: Mutex<bool>,
     /// Serializes Master Password verification calls so parallel IPC cannot bypass backoff or OOM.
@@ -41,11 +43,12 @@ impl Default for AppState {
     fn default() -> Self {
         let cli_files = std::env::args()
             .skip(1)
-            .filter(|a| Path::new(a).is_file())
+            .filter(|a| file_ops::is_safe_restore_path(a) && Path::new(a).is_file())
             .collect();
         Self {
             master_password: Mutex::new(None),
             tab_passwords: Mutex::new(HashMap::new()),
+            open_tab_paths: Mutex::new(HashMap::new()),
             locked: Mutex::new(false),
             unlock_gate: tauri::async_runtime::Mutex::new(()),
             failed_unlocks: Mutex::new(0),
@@ -146,10 +149,27 @@ fn get_app_info() -> AppInfo {
     }
 }
 
+fn validate_settings_transfer_path(path: &str) -> Result<(), String> {
+    if !file_ops::is_safe_restore_path(path) {
+        return Err("Settings file must be a valid local disk path (UNC/remote paths are blocked).".to_string());
+    }
+    let is_json = Path::new(path.trim())
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    if !is_json {
+        return Err("Settings export/import file must use the '.json' extension.".to_string());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn cmd_load_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
     ensure_unlocked(&state)?;
-    Ok(settings::load_settings())
+    let mut s = settings::load_settings();
+    s.master_password_verifier = s.master_password_verifier.map(|v| v.redacted_for_ipc());
+    s.master_password_verifier_dpapi = None;
+    Ok(s)
 }
 
 #[tauri::command]
@@ -158,10 +178,41 @@ fn cmd_save_settings(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     ensure_unlocked(&state)?;
+    if !new_settings.backup_folder.trim().is_empty()
+        && !file_ops::is_safe_local_dir(&new_settings.backup_folder)
+    {
+        return Err("Backup folder must be a valid local disk directory (UNC/remote paths are blocked).".to_string());
+    }
+    if !new_settings.archive_folder.trim().is_empty()
+        && !file_ops::is_safe_local_dir(&new_settings.archive_folder)
+    {
+        return Err("Archive folder must be a valid local disk directory (UNC/remote paths are blocked).".to_string());
+    }
+    if !new_settings.working_folder.trim().is_empty()
+        && !file_ops::is_safe_local_dir(&new_settings.working_folder)
+    {
+        return Err("Working folder must be a valid local disk directory (UNC/remote paths are blocked).".to_string());
+    }
+
     // Rust backend is the sole authority for master_password_verifier;
     // only cmd_set_master_password may create or rotate it.
     let on_disk = settings::load_settings();
     new_settings.master_password_verifier = on_disk.master_password_verifier.clone();
+    new_settings.master_password_verifier_dpapi = None;
+    new_settings.sanitize_colors();
+    new_settings
+        .recent_files
+        .retain(|p| file_ops::is_safe_restore_path(p));
+    new_settings
+        .last_open_files
+        .retain(|p| file_ops::is_safe_restore_path(p));
+    if new_settings
+        .last_active_file
+        .as_deref()
+        .is_some_and(|p| !file_ops::is_safe_restore_path(p))
+    {
+        new_settings.last_active_file = None;
+    }
 
     // Prevent disabling Master Password unless it has been unlocked in this session
     if on_disk.master_password_enabled
@@ -190,10 +241,16 @@ fn cmd_export_settings(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     ensure_unlocked(&state)?;
-    // Never export Master Password verifier (salt/hash) or Master Password state
+    validate_settings_transfer_path(&path)?;
+    // Never export Master Password verifier, DPAPI blob, or machine-local file history
     export_settings.master_password_verifier = None;
+    export_settings.master_password_verifier_dpapi = None;
     export_settings.master_password_enabled = false;
     export_settings.auto_encrypt_with_master = false;
+    export_settings.recent_files.clear();
+    export_settings.last_open_files.clear();
+    export_settings.last_active_file = None;
+    export_settings.sanitize_colors();
 
     let json = serde_json::to_string_pretty(&export_settings)
         .map_err(|e| format!("Failed to serialize settings: {e}"))?;
@@ -204,6 +261,7 @@ fn cmd_export_settings(
 #[tauri::command]
 fn cmd_import_settings(path: String, state: State<'_, AppState>) -> Result<AppSettings, String> {
     ensure_unlocked(&state)?;
+    validate_settings_transfer_path(&path)?;
     const MAX_SETTINGS_IMPORT_BYTES: u64 = 1024 * 1024; // 1 MiB
     let raw_bytes = file_ops::read_file_capped(Path::new(&path), MAX_SETTINGS_IMPORT_BYTES)
         .map_err(|e| format!("Failed to read settings file: {e}"))?;
@@ -216,11 +274,24 @@ fn cmd_import_settings(path: String, state: State<'_, AppState>) -> Result<AppSe
     }
     let mut imported = serde_json::from_value::<AppSettings>(val)
         .map_err(|e| format!("Invalid settings format: {e}"))?;
-    // Strip security/unknown fields and reject remote/UNC folder paths (prevents SMB exfiltration)
+    // Strip security/unknown/history fields and reject remote/UNC paths (prevents SMB leaks & XSS)
     imported.master_password_verifier = None;
+    imported.master_password_verifier_dpapi = None;
     imported.master_password_enabled = false;
     imported.auto_encrypt_with_master = false;
     imported.extra.clear();
+    imported.recent_files.clear();
+    imported.last_open_files.clear();
+    imported.last_active_file = None;
+    imported.sanitize_colors();
+    imported.backup_filename_suffix = imported
+        .backup_filename_suffix
+        .chars()
+        .filter(|c| {
+            (*c as u32) >= 0x20
+                && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+        .collect();
     if !imported.backup_folder.trim().is_empty()
         && !file_ops::is_safe_local_dir(&imported.backup_folder)
     {
@@ -258,7 +329,7 @@ fn cmd_filter_existing_files(
     ensure_unlocked(&state)?;
     Ok(paths
         .into_iter()
-        .filter(|p| Path::new(p).is_file())
+        .filter(|p| file_ops::is_safe_restore_path(p) && Path::new(p).is_file())
         .collect())
 }
 
@@ -305,14 +376,16 @@ async fn cmd_set_master_password(
         }
     }
 
+    let kdf = crypto::kdf_params_for_preset(Some(&existing_settings.kdf_preset));
     let pw_clone = pw.clone();
     let verifier = tauri::async_runtime::spawn_blocking(move || {
-        crypto::create_master_verifier(&pw_clone).map_err(|e| e.to_string())
+        crypto::create_master_verifier_with_params(&pw_clone, kdf).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("Task join error: {e}"))??;
 
-    existing_settings.master_password_verifier = Some(verifier.clone());
+    let redacted = verifier.redacted_for_ipc();
+    existing_settings.master_password_verifier = Some(verifier);
     settings::save_settings(&existing_settings)?;
 
     let mut guard = state
@@ -321,7 +394,7 @@ async fn cmd_set_master_password(
         .map_err(|_| "State lock poisoned".to_string())?;
     *guard = Some(pw);
     reset_failed_unlocks(&state);
-    Ok(verifier)
+    Ok(redacted)
 }
 
 #[tauri::command]
@@ -388,6 +461,9 @@ fn cmd_clear_tab_password(tab_id: String, state: State<'_, AppState>) -> Result<
     if let Ok(mut map) = state.tab_passwords.lock() {
         map.remove(&tab_id);
     }
+    if let Ok(mut open_map) = state.open_tab_paths.lock() {
+        open_map.remove(&tab_id);
+    }
     Ok(())
 }
 
@@ -431,19 +507,25 @@ async fn cmd_open_file(
     .map_err(|e| format!("Task join error: {e}"))?;
 
     if let OpenFileResponse::Ok {
-        is_encrypted: true,
+        path: opened_path,
+        is_encrypted,
         used_master,
         ..
     } = &resp
     {
-        let chosen = if *used_master {
-            master_for_store
-        } else {
-            explicit_for_store
-        };
-        if let Some(pw) = chosen {
-            if let Ok(mut map) = state.tab_passwords.lock() {
-                map.insert(tab_id, pw);
+        if let Ok(mut open_map) = state.open_tab_paths.lock() {
+            open_map.insert(tab_id.clone(), opened_path.clone());
+        }
+        if *is_encrypted {
+            let chosen = if *used_master {
+                master_for_store
+            } else {
+                explicit_for_store
+            };
+            if let Some(pw) = chosen {
+                if let Ok(mut map) = state.tab_passwords.lock() {
+                    map.insert(tab_id, pw);
+                }
             }
         }
     }
@@ -452,6 +534,7 @@ async fn cmd_open_file(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn cmd_save_file(
     tab_id: String,
     path: String,
@@ -493,6 +576,7 @@ async fn cmd_save_file(
     }
 
     let pw_for_store = resolved_pw.clone();
+    let saved_path = path.clone();
     let resp = tauri::async_runtime::spawn_blocking(move || {
         file_ops::save_file_blocking(
             &path,
@@ -507,6 +591,9 @@ async fn cmd_save_file(
     .await
     .map_err(|e| format!("Task join error: {e}"))??;
 
+    if let Ok(mut open_map) = state.open_tab_paths.lock() {
+        open_map.insert(tab_id.clone(), saved_path);
+    }
     if let Ok(mut map) = state.tab_passwords.lock() {
         if encrypted {
             if let Some(pw) = pw_for_store {
@@ -521,6 +608,7 @@ async fn cmd_save_file(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn cmd_archive_file(
     tab_id: String,
     source_path: String,
@@ -537,6 +625,22 @@ async fn cmd_archive_file(
     state: State<'_, AppState>,
 ) -> Result<ArchiveFileResponse, String> {
     ensure_unlocked(&state)?;
+    let owns_source = state
+        .open_tab_paths
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?
+        .get(&tab_id)
+        .is_some_and(|registered| file_ops::same_local_path(registered, &source_path));
+    if !owns_source {
+        return Err("Source file does not match the active open tab.".to_string());
+    }
+    let configured_archive = settings::load_settings().archive_folder;
+    if configured_archive.trim().is_empty()
+        || !file_ops::same_local_path(&configured_archive, &archive_folder)
+    {
+        return Err("Archive folder does not match configured Settings → Files.".to_string());
+    }
+
     let content = Zeroizing::new(content);
     let resolved_pw: Option<Zeroizing<String>> = if !encrypted {
         None
@@ -563,7 +667,7 @@ async fn cmd_archive_file(
         return Err("Missing encryption password.".to_string());
     }
 
-    tauri::async_runtime::spawn_blocking(move || {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         file_ops::archive_file_blocking(
             &source_path,
             &content,
@@ -577,7 +681,15 @@ async fn cmd_archive_file(
         )
     })
     .await
-    .map_err(|e| format!("Task join error: {e}"))?
+    .map_err(|e| format!("Task join error: {e}"))??;
+
+    if move_file && matches!(res, ArchiveFileResponse::Archived { .. }) {
+        if let Ok(mut open_map) = state.open_tab_paths.lock() {
+            open_map.remove(&tab_id);
+        }
+    }
+
+    Ok(res)
 }
 
 #[tauri::command]
@@ -612,6 +724,22 @@ async fn cmd_unarchive_file(
     state: State<'_, AppState>,
 ) -> Result<UnarchiveFileResponse, String> {
     ensure_unlocked(&state)?;
+    let configured_archive = settings::load_settings().archive_folder;
+    let in_archive_dir = !configured_archive.trim().is_empty()
+        && file_ops::is_direct_child_of_local_dir(&archive_path, &configured_archive);
+    let is_open_tab = state
+        .open_tab_paths
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?
+        .values()
+        .any(|registered| file_ops::same_local_path(registered, &archive_path));
+    if !in_archive_dir && !is_open_tab {
+        return Err(
+            "Refusing to unarchive a file located outside the configured Archive folder."
+                .to_string(),
+        );
+    }
+
     let mpw = state
         .master_password
         .lock()
@@ -619,6 +747,7 @@ async fn cmd_unarchive_file(
         .clone();
     let explicit_pw = password.map(Zeroizing::new);
     let confirmed = confirm_destination.unwrap_or(false);
+    let require_archived_meta = !in_archive_dir;
 
     tauri::async_runtime::spawn_blocking(move || {
         file_ops::unarchive_file_blocking(
@@ -628,6 +757,7 @@ async fn cmd_unarchive_file(
             target_override.as_deref(),
             overwrite,
             confirmed,
+            require_archived_meta,
         )
     })
     .await

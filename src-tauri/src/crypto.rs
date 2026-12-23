@@ -28,6 +28,10 @@ pub const NONCE_SIZE: usize = 12;
 pub const KEY_SIZE: usize = 32;
 pub const GCM_TAG_SIZE: usize = 16;
 
+const MAX_B64_SALT_LEN: usize = 32;
+const MAX_B64_NONCE_LEN: usize = 24;
+const MAX_B64_HASH_LEN: usize = 64;
+
 const AAD_PREFIX: &str = "sifreli";
 
 fn build_body_aad(kdf: &str, cipher: &str, params: KdfParams, has_meta: bool) -> Vec<u8> {
@@ -162,6 +166,7 @@ fn default_memory_cost() -> u32 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MasterVerifier {
     pub kdf: String,
     pub salt: String,
@@ -172,6 +177,21 @@ pub struct MasterVerifier {
     pub lanes: u32,
     #[serde(default = "default_memory_cost")]
     pub memory_cost: u32,
+}
+
+impl MasterVerifier {
+    /// Returns a copy with `salt` and `hash` redacted so raw verifier material
+    /// never crosses the Tauri IPC boundary into the WebView2 JS heap.
+    pub fn redacted_for_ipc(&self) -> Self {
+        Self {
+            kdf: self.kdf.clone(),
+            salt: "[DPAPI]".to_string(),
+            hash: "[DPAPI]".to_string(),
+            iterations: self.iterations,
+            lanes: self.lanes,
+            memory_cost: self.memory_cost,
+        }
+    }
 }
 
 pub fn derive_key(
@@ -399,6 +419,11 @@ fn parse_and_validate_envelope(raw_bytes: &[u8]) -> Result<ParsedEnvelope, Crypt
             "Incomplete encrypted metadata fields.".into(),
         ));
     }
+    if env.salt.len() > MAX_B64_SALT_LEN || env.nonce.len() > MAX_B64_NONCE_LEN {
+        return Err(CryptoError::CorruptedFile(
+            "Oversized salt or nonce field.".into(),
+        ));
+    }
 
     let salt = BASE64
         .decode(&env.salt)
@@ -424,6 +449,11 @@ fn parse_and_validate_envelope(raw_bytes: &[u8]) -> Result<ParsedEnvelope, Crypt
 
     let meta = match (env.meta_nonce.as_deref(), env.meta_ciphertext.as_deref()) {
         (Some(mn_b64), Some(mc_b64)) => {
+            if mn_b64.len() > MAX_B64_NONCE_LEN {
+                return Err(CryptoError::CorruptedFile(
+                    "Oversized metadata nonce field.".into(),
+                ));
+            }
             let mn_bytes = BASE64
                 .decode(mn_b64)
                 .map_err(|_| CryptoError::CorruptedFile("Invalid metadata nonce base64.".into()))?;
@@ -577,6 +607,13 @@ pub fn decrypt_metadata_only(
 }
 
 pub fn create_master_verifier(password: &str) -> Result<MasterVerifier, CryptoError> {
+    create_master_verifier_with_params(password, KdfParams::default())
+}
+
+pub fn create_master_verifier_with_params(
+    password: &str,
+    kdf: KdfParams,
+) -> Result<MasterVerifier, CryptoError> {
     if password.is_empty() {
         return Err(CryptoError::Internal(
             "Master Password cannot be empty.".into(),
@@ -584,25 +621,22 @@ pub fn create_master_verifier(password: &str) -> Result<MasterVerifier, CryptoEr
     }
     let mut salt = [0u8; SALT_SIZE];
     rand::thread_rng().fill_bytes(&mut salt);
-    let digest = derive_key(
-        password,
-        &salt,
-        ARGON2_ITERATIONS,
-        ARGON2_LANES,
-        ARGON2_MEMORY_COST,
-    )?;
+    let digest = derive_key(password, &salt, kdf.iterations, kdf.lanes, kdf.memory_cost)?;
     Ok(MasterVerifier {
         kdf: KDF_NAME.to_string(),
         salt: BASE64.encode(salt),
-        hash: BASE64.encode(&*digest),
-        iterations: ARGON2_ITERATIONS,
-        lanes: ARGON2_LANES,
-        memory_cost: ARGON2_MEMORY_COST,
+        hash: BASE64.encode(*digest),
+        iterations: kdf.iterations,
+        lanes: kdf.lanes,
+        memory_cost: kdf.memory_cost,
     })
 }
 
 pub fn verify_master_password(password: &str, verifier: &MasterVerifier) -> bool {
-    if verifier.kdf != KDF_NAME {
+    if verifier.kdf != KDF_NAME
+        || verifier.salt.len() > MAX_B64_SALT_LEN
+        || verifier.hash.len() > MAX_B64_HASH_LEN
+    {
         return false;
     }
     let Ok(salt) = BASE64.decode(&verifier.salt) else {
@@ -704,9 +738,43 @@ mod tests {
 
     #[test]
     fn master_verifier_round_trip() {
-        let v = create_master_verifier("MyMaster!2026").expect("verifier");
+        let high = kdf_params_for_preset(Some("high"));
+        let v = create_master_verifier_with_params("MyMaster!2026", high).expect("verifier");
+        assert_eq!(v.memory_cost, 128 * 1024);
+        assert_eq!(v.iterations, 4);
         assert!(verify_master_password("MyMaster!2026", &v));
         assert!(!verify_master_password("wrong", &v));
+
+        // Redacted IPC copy must never validate or leak salt/hash
+        let redacted = v.redacted_for_ipc();
+        assert_eq!(redacted.salt, "[DPAPI]");
+        assert_eq!(redacted.hash, "[DPAPI]");
+        assert!(!verify_master_password("MyMaster!2026", &redacted));
+
+        // Unknown extra JSON fields on MasterVerifier must be rejected
+        let mut raw_val = serde_json::to_value(&v).unwrap();
+        raw_val["extra_injected"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<MasterVerifier>(raw_val).is_err());
+    }
+
+    #[test]
+    fn rejects_oversized_base64_header_fields() {
+        let raw = encrypt_text("safe text", "pw").unwrap();
+        let mut val: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        val["salt"] = serde_json::json!("A".repeat(128));
+        let bad_salt = serde_json::to_vec(&val).unwrap();
+        assert!(matches!(
+            decrypt_file(&bad_salt, "pw"),
+            Err(CryptoError::CorruptedFile(_))
+        ));
+
+        let mut val2: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        val2["nonce"] = serde_json::json!("A".repeat(128));
+        let bad_nonce = serde_json::to_vec(&val2).unwrap();
+        assert!(matches!(
+            decrypt_file(&bad_nonce, "pw"),
+            Err(CryptoError::CorruptedFile(_))
+        ));
     }
 
     #[test]

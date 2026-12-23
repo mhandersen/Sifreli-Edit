@@ -14,6 +14,14 @@ use crate::crypto::{self, CryptoError, FileMetadata};
 pub const MAX_OPEN_FILE_BYTES: u64 = 50 * 1024 * 1024; // 50 MiB
 pub const MAX_SCAN_FILE_BYTES: u64 = 25 * 1024 * 1024; // 25 MiB
 
+/// Windows executable, script, shortcut, and autorun file extensions that Sifreli Edit
+/// must never write via Save, Backup, Archive, or Unarchive.
+const BLOCKED_SAVE_EXTENSIONS: &[&str] = &[
+    "exe", "dll", "sys", "drv", "ocx", "cpl", "bat", "cmd", "ps1", "psm1", "psd1", "vbs", "vbe",
+    "js", "jse", "wsf", "wsh", "hta", "scr", "msi", "msp", "lnk", "url", "scf", "reg", "com",
+    "pif", "inf", "chm",
+];
+
 fn is_win32_reserved_device_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).trim();
     matches!(
@@ -229,6 +237,70 @@ pub fn is_safe_local_dir(dir_str: &str) -> bool {
     has_strict_local_disk_components(dir_str, false)
 }
 
+/// Validates that `path_str` is a safe local disk file path (not UNC, traversal, ADS,
+/// reserved device, or `settings.json`) and does not target a blocked Windows executable,
+/// script, shortcut, or autorun extension.
+pub fn validate_user_save_target(path_str: &str) -> Result<(), String> {
+    if !is_safe_restore_path(path_str) {
+        return Err(
+            "Refusing to write to an unsafe, reserved, or remote (UNC) path.".to_string(),
+        );
+    }
+    if let Some(ext) = Path::new(path_str.trim())
+        .extension()
+        .and_then(|e| e.to_str())
+    {
+        let lower = ext.to_ascii_lowercase();
+        if BLOCKED_SAVE_EXTENSIONS.contains(&lower.as_str()) {
+            return Err(format!(
+                "Refusing to write executable or script file extension '.{lower}'."
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Case-insensitive component comparison for two validated local Windows paths.
+pub fn same_local_path(a: &str, b: &str) -> bool {
+    let norm = |s: &str| -> Vec<String> {
+        Path::new(s.trim())
+            .components()
+            .filter(|c| !matches!(c, Component::CurDir))
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect()
+    };
+    let na = norm(a);
+    let nb = norm(b);
+    !na.is_empty() && na == nb
+}
+
+/// Verifies that `file_path_str` is a regular (non-symlink) file located directly
+/// inside `dir_str` after canonicalizing directory junctions.
+pub fn is_direct_child_of_local_dir(file_path_str: &str, dir_str: &str) -> bool {
+    if !is_safe_restore_path(file_path_str) || !is_safe_local_dir(dir_str) {
+        return false;
+    }
+    let file_path = Path::new(file_path_str.trim());
+    let Ok(sym_meta) = fs::symlink_metadata(file_path) else {
+        return false;
+    };
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+        return false;
+    }
+    let Some(parent) = file_path.parent() else {
+        return false;
+    };
+    let Ok(canon_dir) = ensure_canonical_local_dir(Path::new(dir_str.trim())) else {
+        return false;
+    };
+    let Ok(canon_parent) = ensure_canonical_local_dir(parent) else {
+        return false;
+    };
+    canon_parent
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&canon_dir.to_string_lossy())
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct BackupOptions {
     pub enabled: bool,
@@ -393,6 +465,12 @@ pub fn open_file_blocking(
     explicit_password: Option<&str>,
     master_password: Option<&str>,
 ) -> OpenFileResponse {
+    if !is_safe_restore_path(path_str) {
+        return OpenFileResponse::Error {
+            path: path_str.to_string(),
+            message: "Refusing to open unsafe, reserved, or remote (UNC) path.".to_string(),
+        };
+    }
     let path = Path::new(path_str);
     let raw = match read_file_capped(path, MAX_OPEN_FILE_BYTES) {
         Ok(b) => Zeroizing::new(b),
@@ -490,13 +568,18 @@ pub fn build_backup_path(
         .ok_or_else(|| "Could not determine source filename for backup.".to_string())?;
     let safe_suffix: String = suffix
         .chars()
-        .filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .filter(|c| {
+            (*c as u32) >= 0x20
+                && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
         .collect();
     let backup_name = match source_path.extension().and_then(|e| e.to_str()) {
         Some(ext) if !ext.is_empty() => format!("{stem}{safe_suffix}.{ext}"),
         _ => format!("{stem}{safe_suffix}"),
     };
-    Ok(PathBuf::from(backup_folder.trim()).join(backup_name))
+    let joined = PathBuf::from(backup_folder.trim()).join(backup_name);
+    validate_user_save_target(&joined.to_string_lossy())?;
+    Ok(joined)
 }
 
 fn write_backup_file(
@@ -528,6 +611,7 @@ fn write_backup_file(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn save_file_blocking(
     path_str: &str,
     content: &str,
@@ -537,6 +621,7 @@ pub fn save_file_blocking(
     metadata: Option<&FileMetadata>,
     kdf_preset: Option<&str>,
 ) -> Result<SaveFileResponse, String> {
+    validate_user_save_target(path_str)?;
     let path = Path::new(path_str);
     let bytes: Vec<u8> = if encrypted {
         let pw = password
@@ -570,6 +655,7 @@ pub fn save_file_blocking(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn archive_file_blocking(
     source_path_str: &str,
     content: &str,
@@ -581,6 +667,9 @@ pub fn archive_file_blocking(
     overwrite: bool,
     kdf_preset: Option<&str>,
 ) -> Result<ArchiveFileResponse, String> {
+    if !is_safe_restore_path(source_path_str) {
+        return Err("Refusing to archive an unsafe or remote (UNC) source path.".to_string());
+    }
     let folder_trimmed = archive_folder.trim();
     if folder_trimmed.is_empty() {
         return Err("Archive folder is not configured in Settings → Files.".to_string());
@@ -600,6 +689,7 @@ pub fn archive_file_blocking(
     let canon_dir = ensure_canonical_local_dir(dest_dir)?;
 
     let dest_path = dest_dir.join(file_name);
+    validate_user_save_target(&dest_path.to_string_lossy())?;
 
     // Prevent archiving onto the exact same file path
     if let Ok(canon_src) = fs::canonicalize(source_path) {
@@ -757,7 +847,7 @@ pub fn list_archived_files_blocking(
         }
     }
 
-    entries.sort_by(|a, b| b.archived_at.cmp(&a.archived_at));
+    entries.sort_by_key(|a| std::cmp::Reverse(a.archived_at));
     Ok(entries)
 }
 
@@ -777,7 +867,11 @@ pub fn unarchive_file_blocking(
     target_override: Option<&str>,
     overwrite: bool,
     confirm_destination: bool,
+    require_archived_metadata: bool,
 ) -> Result<UnarchiveFileResponse, String> {
+    if !is_safe_restore_path(archive_path_str) {
+        return Err("Refusing to unarchive an unsafe or remote (UNC) path.".to_string());
+    }
     let archive_path = Path::new(archive_path_str);
     let raw = Zeroizing::new(
         read_file_capped(archive_path, MAX_OPEN_FILE_BYTES)
@@ -836,6 +930,13 @@ pub fn unarchive_file_blocking(
         (c, FileMetadata::default(), None)
     };
 
+    if require_archived_metadata && (!is_sifr || !metadata.archived) {
+        return Err(
+            "Refusing to unarchive a file located outside the configured Archive folder."
+                .to_string(),
+        );
+    }
+
     let has_explicit_override = target_override
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
@@ -860,9 +961,7 @@ pub fn unarchive_file_blocking(
         }
     };
 
-    if !is_safe_restore_path(&target_str) {
-        return Err("Refusing to restore to an unsafe or remote (UNC) path.".to_string());
-    }
+    validate_user_save_target(&target_str)?;
     if !has_expected_restore_extension(&target_str, is_sifr) {
         return Err(format!(
             "Restore path must use the '{}' file extension.",
@@ -1217,16 +1316,32 @@ mod tests {
         assert!(listed[0].archived_at > 0);
 
         // 5. Unarchive -> asks ConfirmRestore first, then restores to original_path and clears archive metadata
-        match unarchive_file_blocking(&arch_file_path, None, Some("master-pw"), None, false, false)
-            .unwrap()
+        match unarchive_file_blocking(
+            &arch_file_path,
+            None,
+            Some("master-pw"),
+            None,
+            false,
+            false,
+            false,
+        )
+        .unwrap()
         {
             UnarchiveFileResponse::ConfirmRestore { target_path } => {
                 assert_eq!(target_path, src_str);
             }
             other => panic!("Expected ConfirmRestore before writing, got {other:?}"),
         }
-        match unarchive_file_blocking(&arch_file_path, None, Some("master-pw"), None, false, true)
-            .unwrap()
+        match unarchive_file_blocking(
+            &arch_file_path,
+            None,
+            Some("master-pw"),
+            None,
+            false,
+            true,
+            false,
+        )
+        .unwrap()
         {
             UnarchiveFileResponse::Unarchived { restored_path } => {
                 assert_eq!(restored_path, src_str);
@@ -1277,6 +1392,7 @@ mod tests {
             None,
             false,
             false,
+            false,
         )
         .unwrap()
         {
@@ -1302,6 +1418,7 @@ mod tests {
             None,
             false,
             true,
+            false,
         )
         .unwrap()
         {
@@ -1345,6 +1462,7 @@ mod tests {
             Some(restored.to_str().unwrap()),
             false,
             true,
+            true,
         )
         .unwrap()
         {
@@ -1354,6 +1472,31 @@ mod tests {
         let restored_raw = fs::read(&restored).unwrap();
         let preserved = crypto::extract_kdf_params(&restored_raw).unwrap();
         assert_eq!(preserved, high_kdf);
+
+        // 4. Executable/script save extensions, UNC open paths, and device-name backup suffixes are blocked
+        let bad_bat = base.join("autorun.bat");
+        assert!(save_file_blocking(
+            bad_bat.to_str().unwrap(),
+            "@echo off",
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_err());
+
+        match open_file_blocking(r"\\attacker.example\share\leak.sifr", None, None) {
+            OpenFileResponse::Error { .. } => {}
+            other => panic!("Expected Error for UNC open path, got {other:?}"),
+        }
+
+        // Suffix "N" on stem "CO.sifr" would form reserved device "CON.sifr" -> rejected
+        let co_src = base.join("CO.sifr");
+        assert!(build_backup_path(&co_src, base.to_str().unwrap(), "N").is_err());
+        // Suffix ".bat" on extensionless file "readme" -> rejected
+        let no_ext = base.join("readme");
+        assert!(build_backup_path(&no_ext, base.to_str().unwrap(), ".bat").is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

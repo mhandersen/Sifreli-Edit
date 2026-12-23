@@ -5,10 +5,150 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::MasterVerifier;
+
+const DPAPI_ENTROPY: &[u8] = b"SifreliEdit.MasterVerifier.v1";
+const MAX_DPAPI_B64_LEN: usize = 16 * 1024;
+
+#[cfg(windows)]
+fn dpapi_protect(plaintext: &[u8]) -> Result<String, String> {
+    use std::ptr;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    let cb_in = u32::try_from(plaintext.len())
+        .map_err(|_| "Verifier payload exceeds DPAPI size limit.".to_string())?;
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: cb_in,
+        pbData: plaintext.as_ptr() as *mut u8,
+    };
+    let entropy_blob = CRYPT_INTEGER_BLOB {
+        cbData: DPAPI_ENTROPY.len() as u32,
+        pbData: DPAPI_ENTROPY.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: ptr::null_mut(),
+    };
+
+    // SAFETY: `in_blob` and `entropy_blob` point to valid live byte slices for the
+    // duration of the call; `out_blob` is stack-allocated and freed via `LocalFree`.
+    let ok = unsafe {
+        CryptProtectData(
+            &in_blob,
+            ptr::null(),
+            &entropy_blob,
+            ptr::null(),
+            ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pbData.is_null() {
+        return Err("Windows DPAPI CryptProtectData failed.".to_string());
+    }
+
+    let encoded = unsafe {
+        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+        let b64 = BASE64.encode(slice);
+        LocalFree(out_blob.pbData as *mut core::ffi::c_void);
+        b64
+    };
+    Ok(encoded)
+}
+
+#[cfg(windows)]
+fn dpapi_unprotect(b64: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    use std::ptr;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    let trimmed = b64.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_DPAPI_B64_LEN {
+        return Err("Invalid DPAPI verifier length.".to_string());
+    }
+    let mut cipher = BASE64
+        .decode(trimmed)
+        .map_err(|_| "Invalid DPAPI base64.".to_string())?;
+    if cipher.is_empty() {
+        return Err("Empty DPAPI ciphertext.".to_string());
+    }
+    let cb_in = u32::try_from(cipher.len())
+        .map_err(|_| "DPAPI blob exceeds size limit.".to_string())?;
+
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: cb_in,
+        pbData: cipher.as_mut_ptr(),
+    };
+    let entropy_blob = CRYPT_INTEGER_BLOB {
+        cbData: DPAPI_ENTROPY.len() as u32,
+        pbData: DPAPI_ENTROPY.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: ptr::null_mut(),
+    };
+
+    // SAFETY: `in_blob` and `entropy_blob` point to valid buffers; `out_blob.pbData`
+    // is allocated by Windows LocalAlloc on success, zeroized, and freed via `LocalFree`.
+    let ok = unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            ptr::null_mut(),
+            &entropy_blob,
+            ptr::null(),
+            ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || (out_blob.cbData > 0 && out_blob.pbData.is_null()) {
+        return Err("Windows DPAPI CryptUnprotectData failed.".to_string());
+    }
+
+    let plain = unsafe {
+        let out_slice =
+            std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
+        let copied = Zeroizing::new(out_slice.to_vec());
+        out_slice.zeroize();
+        if !out_blob.pbData.is_null() {
+            LocalFree(out_blob.pbData as *mut core::ffi::c_void);
+        }
+        copied
+    };
+    Ok(plain)
+}
+
+#[cfg(not(windows))]
+fn dpapi_protect(plaintext: &[u8]) -> Result<String, String> {
+    Ok(BASE64.encode(plaintext))
+}
+
+#[cfg(not(windows))]
+fn dpapi_unprotect(b64: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    let trimmed = b64.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_DPAPI_B64_LEN {
+        return Err("Invalid verifier length.".to_string());
+    }
+    BASE64
+        .decode(trimmed)
+        .map(Zeroizing::new)
+        .map_err(|_| "Invalid verifier base64.".to_string())
+}
+
+pub fn is_valid_hex_color(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(|b| b.is_ascii_hexdigit())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -24,7 +164,10 @@ pub struct AppSettings {
     pub block_cursor_color: String,
     pub block_cursor_transparency: u8,
     pub master_password_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub master_password_verifier: Option<MasterVerifier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_password_verifier_dpapi: Option<String>,
     pub auto_encrypt_with_master: bool,
     pub kdf_preset: String,
     pub auto_lock_minutes: u32,
@@ -78,6 +221,7 @@ impl Default for AppSettings {
             block_cursor_transparency: 3,
             master_password_enabled: false,
             master_password_verifier: None,
+            master_password_verifier_dpapi: None,
             auto_encrypt_with_master: false,
             kdf_preset: "standard".into(),
             auto_lock_minutes: 0,
@@ -117,6 +261,31 @@ impl Default for AppSettings {
     }
 }
 
+impl AppSettings {
+    pub fn sanitize_colors(&mut self) {
+        let tb = self.toolbar_icon_color.trim().to_string();
+        if tb.is_empty() || !is_valid_hex_color(&tb) {
+            self.toolbar_icon_color.clear();
+        } else {
+            self.toolbar_icon_color = tb;
+        }
+
+        let bc = self.block_cursor_color.trim().to_string();
+        if is_valid_hex_color(&bc) {
+            self.block_cursor_color = bc;
+        } else {
+            self.block_cursor_color = "#14B8A6".to_string();
+        }
+
+        for palette_map in self.color_overrides.values_mut() {
+            palette_map.retain(|_, v| is_valid_hex_color(v.trim()));
+            for v in palette_map.values_mut() {
+                *v = v.trim().to_string();
+            }
+        }
+    }
+}
+
 pub fn settings_path() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
         PathBuf::from(appdata).join("Sifreli").join("settings.json")
@@ -127,12 +296,52 @@ pub fn settings_path() -> PathBuf {
     }
 }
 
+fn decode_settings_json(raw: &str) -> (AppSettings, bool) {
+    let mut s: AppSettings = serde_json::from_str(raw).unwrap_or_default();
+    let mut needs_dpapi_migration = false;
+
+    if let Some(blob) = s.master_password_verifier_dpapi.take() {
+        // When a DPAPI-sealed verifier is present, never fall back to any plaintext verifier
+        s.master_password_verifier = dpapi_unprotect(&blob)
+            .ok()
+            .and_then(|plain| serde_json::from_slice::<MasterVerifier>(&plain).ok());
+    } else if s.master_password_verifier.is_some() {
+        // Legacy plaintext verifier on disk -> migrate immediately to DPAPI
+        needs_dpapi_migration = true;
+    }
+
+    s.sanitize_colors();
+    (s, needs_dpapi_migration)
+}
+
+fn encode_settings_json(settings: &AppSettings) -> Result<String, String> {
+    let mut to_save = settings.clone();
+    to_save.sanitize_colors();
+    to_save.master_password_verifier_dpapi = None;
+
+    if let Some(verifier) = to_save.master_password_verifier.take() {
+        let plain = Zeroizing::new(
+            serde_json::to_vec(&verifier)
+                .map_err(|e| format!("Could not serialize MasterVerifier: {e}"))?,
+        );
+        let sealed = dpapi_protect(&plain)?;
+        to_save.master_password_verifier_dpapi = Some(sealed);
+    }
+
+    serde_json::to_string_pretty(&to_save)
+        .map_err(|e| format!("Could not serialize settings: {e}"))
+}
+
 pub fn load_settings() -> AppSettings {
     let path = settings_path();
     let Ok(raw) = fs::read_to_string(&path) else {
         return AppSettings::default();
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    let (settings, needs_migration) = decode_settings_json(&raw);
+    if needs_migration {
+        let _ = save_settings(&settings);
+    }
+    settings
 }
 
 pub fn save_settings(settings: &AppSettings) -> Result<(), String> {
@@ -140,8 +349,63 @@ pub fn save_settings(settings: &AppSettings) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Could not create config dir: {e}"))?;
     }
-    let json = serde_json::to_string_pretty(settings)
-        .map_err(|e| format!("Could not serialize settings: {e}"))?;
+    let json = encode_settings_json(settings)?;
     crate::file_ops::atomic_write_settings(&path, json.as_bytes())
         .map_err(|e| format!("Could not write settings: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::{create_master_verifier, verify_master_password};
+
+    #[test]
+    fn dpapi_seals_verifier_on_disk_and_rejects_tampering() {
+        let verifier = create_master_verifier("DPAPITest!2026").unwrap();
+        let raw_salt = verifier.salt.clone();
+        let raw_hash = verifier.hash.clone();
+
+        let mut s = AppSettings {
+            master_password_enabled: true,
+            master_password_verifier: Some(verifier),
+            toolbar_icon_color: "\"><img src=x onerror=alert(1)>".into(),
+            block_cursor_color: "not-a-color".into(),
+            ..Default::default()
+        };
+        let mut dark_overrides = HashMap::new();
+        dark_overrides.insert("editor_fg".into(), "#E6EAF0".into());
+        dark_overrides.insert("editor_bg".into(), "\" onload=\"evil()".into());
+        s.color_overrides.insert("dark".into(), dark_overrides);
+
+        let disk_json = encode_settings_json(&s).expect("encode_settings_json");
+        assert!(
+            !disk_json.contains(&raw_salt),
+            "raw salt must never appear in on-disk settings.json"
+        );
+        assert!(
+            !disk_json.contains(&raw_hash),
+            "raw hash must never appear in on-disk settings.json"
+        );
+        assert!(disk_json.contains("master_password_verifier_dpapi"));
+
+        let (loaded, needs_migration) = decode_settings_json(&disk_json);
+        assert!(!needs_migration);
+        assert_eq!(loaded.toolbar_icon_color, "");
+        assert_eq!(loaded.block_cursor_color, "#14B8A6");
+        assert_eq!(loaded.color_overrides["dark"].len(), 1);
+        assert_eq!(loaded.color_overrides["dark"]["editor_fg"], "#E6EAF0");
+        assert!(loaded.master_password_verifier_dpapi.is_none());
+        let loaded_v = loaded
+            .master_password_verifier
+            .expect("DPAPI unprotect verifier");
+        assert!(verify_master_password("DPAPITest!2026", &loaded_v));
+
+        // Tampered DPAPI blob + injected plaintext verifier -> must reject BOTH
+        let mut val: serde_json::Value = serde_json::from_str(&disk_json).unwrap();
+        val["master_password_verifier_dpapi"] = serde_json::json!("AAAA_tampered_blob_AAAA");
+        val["master_password_verifier"] = serde_json::to_value(&loaded_v).unwrap();
+        let tampered_json = serde_json::to_string(&val).unwrap();
+        let (tampered_loaded, _) = decode_settings_json(&tampered_json);
+        assert!(tampered_loaded.master_password_verifier.is_none());
+    }
 }
