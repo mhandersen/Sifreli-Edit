@@ -295,6 +295,11 @@ export class SifreliEditor {
         history(),
         drawSelection(),
         EditorState.allowMultipleSelections.of(true),
+        EditorView.contentAttributes.of({
+          spellcheck: "false",
+          autocorrect: "off",
+          autocapitalize: "off",
+        }),
         rectangularSelection(),
         crosshairCursor(),
         highlightActiveLine(),

@@ -55,6 +55,12 @@ fn has_strict_local_disk_components(path_str: &str, require_leaf: bool) -> bool 
     if trimmed.is_empty() || trimmed.chars().any(|c| (c as u32) < 0x20) {
         return false;
     }
+    if trimmed
+        .split(['\\', '/'])
+        .any(|seg| seg == "." || seg == "..")
+    {
+        return false;
+    }
     let p = Path::new(trimmed);
     let mut comps = p.components();
 
@@ -270,6 +276,8 @@ pub struct ArchivedFileEntry {
 pub enum UnarchiveFileResponse {
     #[serde(rename = "unarchived")]
     Unarchived { restored_path: String },
+    #[serde(rename = "confirm_restore")]
+    ConfirmRestore { target_path: String },
     #[serde(rename = "exists")]
     Exists {
         target_path: String,
@@ -753,12 +761,22 @@ pub fn list_archived_files_blocking(
     Ok(entries)
 }
 
+fn has_expected_restore_extension(path_str: &str, expected_sifr: bool) -> bool {
+    let expected = if expected_sifr { "sifr" } else { "txt" };
+    Path::new(path_str.trim())
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case(expected))
+        .unwrap_or(false)
+}
+
 pub fn unarchive_file_blocking(
     archive_path_str: &str,
     explicit_password: Option<&str>,
     master_password: Option<&str>,
     target_override: Option<&str>,
     overwrite: bool,
+    confirm_destination: bool,
 ) -> Result<UnarchiveFileResponse, String> {
     let archive_path = Path::new(archive_path_str);
     let raw = Zeroizing::new(
@@ -818,6 +836,10 @@ pub fn unarchive_file_blocking(
         (c, FileMetadata::default(), None)
     };
 
+    let has_explicit_override = target_override
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+
     let target_str = match target_override
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
@@ -827,7 +849,7 @@ pub fn unarchive_file_blocking(
                 .original_path
                 .as_deref()
                 .map(|s| s.trim())
-                .filter(|s| is_safe_restore_path(s))
+                .filter(|s| is_safe_restore_path(s) && has_expected_restore_extension(s, is_sifr))
                 .map(|s| s.to_string())
         }) {
         Some(t) => t,
@@ -841,6 +863,12 @@ pub fn unarchive_file_blocking(
     if !is_safe_restore_path(&target_str) {
         return Err("Refusing to restore to an unsafe or remote (UNC) path.".to_string());
     }
+    if !has_expected_restore_extension(&target_str, is_sifr) {
+        return Err(format!(
+            "Restore path must use the '{}' file extension.",
+            if is_sifr { ".sifr" } else { ".txt" }
+        ));
+    }
 
     let target_path = Path::new(&target_str);
     if target_path.exists() && !overwrite {
@@ -848,6 +876,11 @@ pub fn unarchive_file_blocking(
         return Ok(UnarchiveFileResponse::Exists {
             target_path: target_str,
             existing_mtime,
+        });
+    }
+    if !target_path.exists() && !has_explicit_override && !confirm_destination {
+        return Ok(UnarchiveFileResponse::ConfirmRestore {
+            target_path: target_str,
         });
     }
 
@@ -1183,8 +1216,16 @@ mod tests {
         assert!(listed[0].size > 0);
         assert!(listed[0].archived_at > 0);
 
-        // 5. Unarchive -> restores to original_path and clears archive metadata
-        match unarchive_file_blocking(&arch_file_path, None, Some("master-pw"), None, false)
+        // 5. Unarchive -> asks ConfirmRestore first, then restores to original_path and clears archive metadata
+        match unarchive_file_blocking(&arch_file_path, None, Some("master-pw"), None, false, false)
+            .unwrap()
+        {
+            UnarchiveFileResponse::ConfirmRestore { target_path } => {
+                assert_eq!(target_path, src_str);
+            }
+            other => panic!("Expected ConfirmRestore before writing, got {other:?}"),
+        }
+        match unarchive_file_blocking(&arch_file_path, None, Some("master-pw"), None, false, true)
             .unwrap()
         {
             UnarchiveFileResponse::Unarchived { restored_path } => {
@@ -1229,11 +1270,43 @@ mod tests {
             crypto::encrypt_file_with_params("hello", Some(&unc_meta), "pw", high_kdf).unwrap();
         atomic_write(&unc_file, &raw_unc).unwrap();
 
-        match unarchive_file_blocking(unc_file.to_str().unwrap(), Some("pw"), None, None, false)
-            .unwrap()
+        match unarchive_file_blocking(
+            unc_file.to_str().unwrap(),
+            Some("pw"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .unwrap()
         {
             UnarchiveFileResponse::NeedTargetPath { .. } => {}
             other => panic!("Expected NeedTargetPath for UNC path, got {other:?}"),
+        }
+
+        // 1b. Extension spoofing in original_path (.cmd in Startup) -> must return NeedTargetPath
+        let cmd_spoof_file = base.join("spoof.sifr");
+        let spoof_meta = FileMetadata {
+            archived: true,
+            archived_at: Some(1_735_000_000),
+            original_path: Some(base.join("autorun.cmd").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let raw_spoof =
+            crypto::encrypt_file_with_params("hello", Some(&spoof_meta), "pw", high_kdf).unwrap();
+        atomic_write(&cmd_spoof_file, &raw_spoof).unwrap();
+        match unarchive_file_blocking(
+            cmd_spoof_file.to_str().unwrap(),
+            Some("pw"),
+            None,
+            None,
+            false,
+            true,
+        )
+        .unwrap()
+        {
+            UnarchiveFileResponse::NeedTargetPath { .. } => {}
+            other => panic!("Expected NeedTargetPath for .cmd extension spoof, got {other:?}"),
         }
 
         // 2. Traversal, mixed-slash UNC, NT namespace, ADS, reserved devices & settings.json -> all rejected
@@ -1253,8 +1326,14 @@ mod tests {
 
         let sp = crate::settings::settings_path();
         let sp_fwd = sp.to_string_lossy().replace('\\', "/");
+        let sp_dot = sp
+            .parent()
+            .unwrap()
+            .join(".")
+            .join(sp.file_name().unwrap());
         assert!(!is_safe_restore_path(&sp.to_string_lossy()));
         assert!(!is_safe_restore_path(&sp_fwd));
+        assert!(!is_safe_restore_path(&sp_dot.to_string_lossy()));
         assert!(atomic_write(&sp, b"{}").is_err());
 
         // 3. Restoring with safe override preserves High KDF params (128 MiB, 4 iter)
@@ -1265,6 +1344,7 @@ mod tests {
             None,
             Some(restored.to_str().unwrap()),
             false,
+            true,
         )
         .unwrap()
         {

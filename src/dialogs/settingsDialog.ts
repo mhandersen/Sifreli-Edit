@@ -28,6 +28,7 @@ export interface SettingsDialogResult {
   saved: boolean;
   settings: AppSettings;
   masterUnlocked: boolean;
+  masterVerifier: MasterVerifier | null;
 }
 
 export function showSettingsDialog(
@@ -895,6 +896,7 @@ export function showSettingsDialog(
         saved,
         settings: saved ? draft : initialSettings,
         masterUnlocked,
+        masterVerifier: draft.master_password_verifier ?? null,
       });
     };
 

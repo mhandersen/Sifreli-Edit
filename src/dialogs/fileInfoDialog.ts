@@ -47,7 +47,7 @@ export function showFileInfoDialog(
         <div class="muted-line fi-file" style="word-break:break-all"></div>
         <div class="form-row">
           <label class="form-label" style="width:92px" for="fiAuthor">Author:</label>
-          <input id="fiAuthor" type="text" class="text-input fi-author" style="flex:1" autocomplete="off" />
+          <input id="fiAuthor" type="text" class="text-input fi-author" style="flex:1" autocomplete="off" spellcheck="false" />
         </div>
         <div class="form-row" style="align-items:flex-start">
           <label class="form-label" style="width:92px;padding-top:5px" for="fiDesc">Description:</label>
@@ -55,6 +55,7 @@ export function showFileInfoDialog(
             id="fiDesc"
             class="text-input fi-desc"
             rows="3"
+            spellcheck="false"
             style="flex:1;resize:vertical;min-height:60px;font-family:inherit"
           ></textarea>
         </div>
@@ -67,6 +68,7 @@ export function showFileInfoDialog(
             style="flex:1"
             placeholder="Comma-separated, e.g. work, finance, 2026"
             autocomplete="off"
+            spellcheck="false"
           />
         </div>
         <div class="fi-tag-chips" style="display:flex;flex-wrap:wrap;gap:5px;padding-left:100px;min-height:22px"></div>

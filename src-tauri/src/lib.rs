@@ -608,6 +608,7 @@ async fn cmd_unarchive_file(
     password: Option<String>,
     target_override: Option<String>,
     overwrite: bool,
+    confirm_destination: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<UnarchiveFileResponse, String> {
     ensure_unlocked(&state)?;
@@ -617,6 +618,7 @@ async fn cmd_unarchive_file(
         .map_err(|_| "State lock poisoned".to_string())?
         .clone();
     let explicit_pw = password.map(Zeroizing::new);
+    let confirmed = confirm_destination.unwrap_or(false);
 
     tauri::async_runtime::spawn_blocking(move || {
         file_ops::unarchive_file_blocking(
@@ -625,6 +627,7 @@ async fn cmd_unarchive_file(
             mpw.as_deref().map(|s| s.as_str()),
             target_override.as_deref(),
             overwrite,
+            confirmed,
         )
     })
     .await

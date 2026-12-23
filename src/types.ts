@@ -87,6 +87,7 @@ export interface ArchivedFileEntry {
 
 export type UnarchiveFileResponse =
   | { status: "unarchived"; restored_path: string }
+  | { status: "confirm_restore"; target_path: string }
   | { status: "exists"; target_path: string; existing_mtime: number }
   | { status: "need_password"; path: string; master_failed: boolean }
   | { status: "wrong_password"; path: string }

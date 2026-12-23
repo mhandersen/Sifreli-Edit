@@ -91,6 +91,12 @@ export class LockScreen {
     return this.active;
   }
 
+  public showNotice(message: string): void {
+    if (!this.active) return;
+    this.errorEl.textContent = message;
+    this.pwInput.focus();
+  }
+
   public lock(verifier: MasterVerifier, matrixRain: boolean): void {
     this.verifier = verifier;
     this.rainEnabled = matrixRain;

@@ -86,7 +86,7 @@ export class FindInFilesPanel {
       <div class="floating-body">
         <div class="form-row">
           <label class="form-label">Find what:</label>
-          <input type="text" class="text-input fif-query" autocomplete="off" />
+          <input type="text" class="text-input fif-query" autocomplete="off" spellcheck="false" />
         </div>
         <div class="form-row">
           <label class="form-label">Scope:</label>

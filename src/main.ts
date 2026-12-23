@@ -310,6 +310,7 @@ class SifreliApp {
   // ---------------------------------------------------------------------------
 
   private saveActiveStateToTab(): void {
+    if (this.lockScreen?.isLocked()) return;
     const cur = this.activeTab();
     if (cur) {
       cur.editorState = this.editor.getState();
@@ -1130,6 +1131,9 @@ class SifreliApp {
     if (this.lockScreen?.isLocked()) {
       const hasUnsaved = this.tabs.some((t) => t.isModified);
       if (hasUnsaved) {
+        this.lockScreen.showNotice(
+          "Unlock Sifreli Edit first to save or discard unsaved changes."
+        );
         return;
       }
       this.isClosingConfirmed = true;
@@ -2389,6 +2393,7 @@ class SifreliApp {
     let password: string | null = null;
     let targetOverride: string | null = null;
     let overwrite = false;
+    let confirmDestination = false;
 
     while (true) {
       try {
@@ -2397,6 +2402,7 @@ class SifreliApp {
           password,
           targetOverride,
           overwrite,
+          confirmDestination,
         });
 
         if (res.status === "unarchived") {
@@ -2445,12 +2451,28 @@ class SifreliApp {
           const defPath = workDir
             ? `${workDir}\\${entry.file_name}`
             : entry.file_name;
+          const filters = entry.is_encrypted
+            ? [{ name: "Encrypted Text (*.sifr)", extensions: ["sifr"] }]
+            : [{ name: "Text Files (*.txt)", extensions: ["txt"] }];
           const chosen = await saveDialog({
             title: "Choose Restore Location",
             defaultPath: defPath,
+            filters,
           });
           if (!chosen) return false;
           targetOverride = chosen;
+          continue;
+        }
+
+        if (res.status === "confirm_restore") {
+          const ok = await showConfirmDialog(
+            "Unarchive File",
+            `Restore '${entry.file_name}' to:\n${res.target_path}?`,
+            "Restore",
+            "Cancel"
+          );
+          if (!ok) return false;
+          confirmDestination = true;
           continue;
         }
 
@@ -2464,6 +2486,7 @@ class SifreliApp {
           );
           if (!ok) return false;
           overwrite = true;
+          confirmDestination = true;
           continue;
         }
       } catch (err) {
@@ -2475,9 +2498,15 @@ class SifreliApp {
 
   private async openSettings(): Promise<void> {
     const res = await showSettingsDialog(this.settings, this.masterUnlocked);
-    if (!res.saved) return;
-    this.settings = res.settings;
+    // Always sync verifier & unlock state even if user clicked Cancel after setting/unlocking Master Password
+    this.settings.master_password_verifier = res.masterVerifier;
     this.masterUnlocked = res.masterUnlocked;
+    if (!res.saved) {
+      this.updateStatusBar();
+      return;
+    }
+    this.settings = res.settings;
+    this.settings.master_password_verifier = res.masterVerifier;
     await this.saveSettingsNow();
     applyThemeToDocument(this.settings);
     this.toolbar.setVisible(this.settings.show_toolbar !== false);

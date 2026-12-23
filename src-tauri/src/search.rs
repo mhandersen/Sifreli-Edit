@@ -264,7 +264,7 @@ pub fn search_folder_blocking(
 mod tests {
     use super::*;
     use crate::file_ops::save_file_blocking;
-    use std::env;
+    use std::{env, fs};
 
     #[test]
     fn search_folder_finds_plaintext_and_master_sifr_and_skips_other_sifr() {

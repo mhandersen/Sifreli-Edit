@@ -47,11 +47,11 @@ export class FindReplacePanel {
       <div class="floating-body">
         <div class="form-row">
           <label class="form-label">Find what:</label>
-          <input type="text" class="text-input fr-find" autocomplete="off" />
+          <input type="text" class="text-input fr-find" autocomplete="off" spellcheck="false" />
         </div>
         <div class="form-row fr-replace-row">
           <label class="form-label">Replace with:</label>
-          <input type="text" class="text-input fr-replace" autocomplete="off" />
+          <input type="text" class="text-input fr-replace" autocomplete="off" spellcheck="false" />
         </div>
         <div class="checkbox-row">
           <label class="cb-label"><input type="checkbox" class="fr-case" /> Match case</label>
