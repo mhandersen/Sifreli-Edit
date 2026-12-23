@@ -75,6 +75,7 @@ class SifreliApp {
   private suppressingDirty = false;
   private openMenuId: string | null = null;
   private activeContextMenu: HTMLDivElement | null = null;
+  private alwaysOnTop = false;
 
   // Phase 3 Search state & panels
   private lastSearchQuery = "";
@@ -1625,6 +1626,14 @@ class SifreliApp {
         addMenuItem(sub, "Last modified", "", () => this.sortTabs("modified"));
       });
       addMenuItem(drop, "Windows...", "", () => void this.openWindowsDialog());
+      addMenuItem(
+        drop,
+        "Always on Top",
+        "",
+        () => void this.toggleAlwaysOnTop(),
+        false,
+        this.alwaysOnTop
+      );
       addMenuSep(drop);
       this.tabs.forEach((tab, idx) => {
         const dirty = tab.isModified ? "*" : "";
@@ -1965,6 +1974,21 @@ class SifreliApp {
     for (const t of byId.values()) next.push(t);
     this.tabs = next;
     this.renderTabs();
+  }
+
+  private async toggleAlwaysOnTop(): Promise<void> {
+    const next = !this.alwaysOnTop;
+    try {
+      await invoke("cmd_set_always_on_top", { alwaysOnTop: next });
+      this.alwaysOnTop = next;
+      this.toast.show(
+        next ? "Always on Top: Enabled" : "Always on Top: Disabled",
+        "info",
+        2200
+      );
+    } catch (err) {
+      await showMessageDialog("Always on Top", String(err));
+    }
   }
 
   private async openWindowsDialog(): Promise<void> {

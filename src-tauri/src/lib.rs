@@ -475,6 +475,13 @@ fn cmd_format_now(kind: String) -> String {
 }
 
 #[tauri::command]
+fn cmd_set_always_on_top(window: tauri::WebviewWindow, always_on_top: bool) -> Result<(), String> {
+    window
+        .set_always_on_top(always_on_top)
+        .map_err(|e| format!("Failed to update always-on-top: {e}"))
+}
+
+#[tauri::command]
 fn cmd_exit_app(app: tauri::AppHandle) {
     app.exit(0);
 }
@@ -506,6 +513,7 @@ pub fn run() {
             cmd_unarchive_file,
             cmd_search_folder,
             cmd_format_now,
+            cmd_set_always_on_top,
             cmd_exit_app,
         ])
         .run(tauri::generate_context!())
