@@ -30,8 +30,11 @@ export function showFileInfoDialog(
     backdrop.className = "modal-backdrop";
 
     const modal = document.createElement("div");
-    modal.className = "modal-box";
+    modal.className = "modal-dialog";
     modal.style.width = "480px";
+    modal.style.maxHeight = "calc(100vh - 24px)";
+    modal.style.display = "flex";
+    modal.style.flexDirection = "column";
 
     const showUnencNote = opts.filePath !== null && !opts.isEncrypted;
 
@@ -73,9 +76,9 @@ export function showFileInfoDialog(
             : `<div class="muted-line" style="font-size:8.4pt">Saved encrypted inside this <code>.sifr</code> file and searchable via Find in Files.</div>`
         }
       </div>
-      <div class="modal-footer" style="justify-content:flex-end;gap:8px">
+      <div class="modal-footer" style="border-top:1px solid var(--border);justify-content:flex-end;gap:8px">
         <button type="button" class="btn fi-cancel">Cancel</button>
-        <button type="button" class="btn btn-primary fi-ok">OK</button>
+        <button type="button" class="btn primary fi-ok">OK</button>
       </div>
     `;
 

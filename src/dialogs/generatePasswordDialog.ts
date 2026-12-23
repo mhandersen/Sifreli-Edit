@@ -131,83 +131,85 @@ export function showGeneratePasswordDialog(): Promise<string | null> {
     backdrop.className = "modal-backdrop";
 
     const modal = document.createElement("div");
-    modal.className = "modal-box";
-    modal.style.width = "480px";
+    modal.className = "modal-dialog";
+    modal.style.width = "470px";
+    modal.style.maxHeight = "calc(100vh - 24px)";
+    modal.style.display = "flex";
+    modal.style.flexDirection = "column";
 
     modal.innerHTML = `
-      <div class="modal-header">
+      <div class="modal-header" style="padding:10px 14px">
         <span class="modal-title">Generate Password</span>
         <button type="button" class="modal-close gp-x" aria-label="Close">✕</button>
       </div>
-      <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
+      <div class="modal-body" style="display:flex;flex-direction:column;gap:8px;padding:12px 16px;overflow-y:auto">
         <div class="form-row" style="gap:6px">
           <input
             type="text"
             class="text-input gp-output"
             autocomplete="off"
             spellcheck="false"
-            style="flex:1;font-family:Consolas,'Lucida Console','Courier New',monospace;font-size:14px;letter-spacing:0.4px"
+            style="flex:1;min-width:0;font-family:Consolas,'Lucida Console','Courier New',monospace;font-size:13.5px;letter-spacing:0.3px"
           />
-          <button type="button" class="btn btn-sm gp-regen" title="Generate a new password">↻ New</button>
-          <button type="button" class="btn btn-sm gp-copy" title="Copy to clipboard">Copy</button>
+          <button type="button" class="btn btn-sm gp-regen" style="flex-shrink:0" title="Generate a new password">↻ New</button>
+          <button type="button" class="btn btn-sm gp-copy" style="flex-shrink:0" title="Copy to clipboard">Copy</button>
         </div>
 
-        <div class="strength-wrap" style="margin-top:-4px">
+        <div class="strength-wrap" style="margin-top:-2px">
           <div class="strength-track"><div class="strength-fill gp-str-fill"></div></div>
-          <span class="muted gp-str-label" style="min-width:135px;text-align:right"></span>
+          <span class="muted gp-str-label" style="min-width:130px;text-align:right;font-size:8.3pt"></span>
         </div>
 
-        <div class="form-row" style="gap:6px;flex-wrap:wrap">
+        <div class="form-row" style="gap:5px;flex-wrap:wrap">
           <span class="muted-line" style="margin-right:2px">Presets:</span>
           <button type="button" class="btn btn-sm gp-preset" data-preset="strong">Strong (20)</button>
-          <button type="button" class="btn btn-sm gp-preset" data-preset="high">High Security (32)</button>
-          <button type="button" class="btn btn-sm gp-preset" data-preset="alnum">Alphanumeric (16)</button>
+          <button type="button" class="btn btn-sm gp-preset" data-preset="high">High (32)</button>
+          <button type="button" class="btn btn-sm gp-preset" data-preset="alnum">Alnum (16)</button>
           <button type="button" class="btn btn-sm gp-preset" data-preset="pin">PIN (6)</button>
         </div>
 
-        <div class="settings-group" style="margin:0">
-          <div class="settings-group-title">Settings</div>
-          <div class="form-row" style="gap:10px">
-            <label class="form-label" style="width:70px">Length:</label>
+        <div class="settings-group" style="margin:0;padding:8px 11px;gap:6px">
+          <div class="form-row" style="gap:8px">
+            <label class="form-label" style="width:62px">Length:</label>
             <input type="range" class="gp-len-range" min="4" max="128" step="1" style="flex:1" />
-            <input type="number" class="text-input gp-len-num" min="4" max="128" style="width:68px" />
+            <input type="number" class="text-input gp-len-num" min="4" max="128" style="width:62px;flex:none" />
           </div>
 
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;margin-top:8px">
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 12px">
             <label class="cb-label"><input type="checkbox" class="gp-upper" /> Uppercase (A–Z)</label>
             <label class="cb-label"><input type="checkbox" class="gp-lower" /> Lowercase (a–z)</label>
             <label class="cb-label"><input type="checkbox" class="gp-nums" /> Numbers (0–9)</label>
             <label class="cb-label"><input type="checkbox" class="gp-syms" /> Symbols</label>
           </div>
 
-          <div class="form-row gp-sym-row" style="margin-top:6px;gap:8px">
-            <label class="form-label" style="width:70px">Symbols:</label>
+          <div class="form-row gp-sym-row" style="gap:8px">
+            <label class="form-label" style="width:62px">Symbols:</label>
             <input
               type="text"
               class="text-input gp-sym-chars"
               autocomplete="off"
               spellcheck="false"
-              style="flex:1;font-family:Consolas,'Lucida Console',monospace;font-size:12px"
+              style="flex:1;min-width:0;font-family:Consolas,'Lucida Console',monospace;font-size:12px"
             />
           </div>
 
-          <div style="display:flex;flex-direction:column;gap:5px;margin-top:8px">
+          <div style="display:flex;flex-direction:column;gap:3px">
             <label class="cb-label">
               <input type="checkbox" class="gp-ambig" />
-              Exclude ambiguous characters (0, O, o, 1, l, I, |)
+              Exclude ambiguous (0, O, o, 1, l, I, |)
             </label>
             <label class="cb-label">
               <input type="checkbox" class="gp-req" />
-              Include at least one character from each selected set
+              Require at least one character from each selected set
             </label>
           </div>
         </div>
 
         <div class="form-error gp-err" hidden></div>
       </div>
-      <div class="modal-footer" style="justify-content:flex-end;gap:8px">
+      <div class="modal-footer" style="border-top:1px solid var(--border);justify-content:flex-end;gap:8px;padding:9px 14px">
         <button type="button" class="btn gp-cancel">Cancel</button>
-        <button type="button" class="btn btn-primary gp-ok">OK</button>
+        <button type="button" class="btn primary gp-ok">OK</button>
       </div>
     `;
 
