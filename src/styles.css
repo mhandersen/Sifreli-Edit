@@ -66,6 +66,9 @@ body,
   border-radius: 5px;
   border: 2px solid var(--editor-bg);
 }
+::-webkit-scrollbar-corner {
+  background: var(--editor-bg);
+}
 
 /* ============================================================================
    Custom Menu Bar
