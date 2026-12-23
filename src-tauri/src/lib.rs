@@ -22,8 +22,12 @@ use crate::settings::AppSettings;
 pub struct AppState {
     /// Unlocked Master Password held strictly in Rust memory and wiped on lock.
     pub master_password: Mutex<Option<Zeroizing<String>>>,
-    /// Per-tab encryption passwords held strictly in Rust memory (keyed by tab_id).
+    /// Per-tab encryption passwords held strictly in Rust memory (keyed by tab_id) and wiped on lock.
     pub tab_passwords: Mutex<HashMap<String, Zeroizing<String>>>,
+    /// Backend-enforced lock state.
+    pub locked: Mutex<bool>,
+    /// Consecutive failed unlock attempts for progressive throttling.
+    pub failed_unlocks: Mutex<u32>,
     /// File paths passed via command line at launch.
     pub cli_files: Mutex<Vec<String>>,
 }
@@ -37,9 +41,22 @@ impl Default for AppState {
         Self {
             master_password: Mutex::new(None),
             tab_passwords: Mutex::new(HashMap::new()),
+            locked: Mutex::new(false),
+            failed_unlocks: Mutex::new(0),
             cli_files: Mutex::new(cli_files),
         }
     }
+}
+
+fn ensure_unlocked(state: &State<'_, AppState>) -> Result<(), String> {
+    let is_locked = state
+        .locked
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?;
+    if *is_locked {
+        return Err("Editor is locked.".to_string());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]
@@ -83,7 +100,12 @@ fn cmd_save_settings(new_settings: AppSettings) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn cmd_export_settings(path: String, mut export_settings: AppSettings) -> Result<(), String> {
+fn cmd_export_settings(
+    path: String,
+    mut export_settings: AppSettings,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    ensure_unlocked(&state)?;
     // Never export Master Password verifier (salt/hash) or Master Password state
     export_settings.master_password_verifier = None;
     export_settings.master_password_enabled = false;
@@ -91,11 +113,13 @@ fn cmd_export_settings(path: String, mut export_settings: AppSettings) -> Result
 
     let json = serde_json::to_string_pretty(&export_settings)
         .map_err(|e| format!("Failed to serialize settings: {e}"))?;
-    std::fs::write(&path, json).map_err(|e| format!("Failed to write settings file: {e}"))
+    file_ops::atomic_write(Path::new(&path), json.as_bytes())
+        .map_err(|e| format!("Failed to write settings file: {e}"))
 }
 
 #[tauri::command]
-fn cmd_import_settings(path: String) -> Result<AppSettings, String> {
+fn cmd_import_settings(path: String, state: State<'_, AppState>) -> Result<AppSettings, String> {
+    ensure_unlocked(&state)?;
     let raw = std::fs::read_to_string(&path)
         .map_err(|e| format!("Failed to read settings file: {e}"))?;
     let val: serde_json::Value =
@@ -143,6 +167,7 @@ async fn cmd_set_master_password(
     password: String,
     state: State<'_, AppState>,
 ) -> Result<MasterVerifier, String> {
+    ensure_unlocked(&state)?;
     let pw = Zeroizing::new(password);
     let pw_clone = pw.clone();
     let verifier = tauri::async_runtime::spawn_blocking(move || {
@@ -182,17 +207,50 @@ async fn cmd_unlock_master(
             .lock()
             .map_err(|_| "State lock poisoned".to_string())?;
         *guard = Some(candidate);
+        if let Ok(mut f) = state.failed_unlocks.lock() {
+            *f = 0;
+        }
+        if let Ok(mut l) = state.locked.lock() {
+            *l = false;
+        }
+    } else {
+        let fails = {
+            let mut f = state
+                .failed_unlocks
+                .lock()
+                .map_err(|_| "State lock poisoned".to_string())?;
+            *f = f.saturating_add(1);
+            *f
+        };
+        let delay_ms = (u64::from(fails) * 500).min(5_000);
+        tauri::async_runtime::spawn_blocking(move || {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        })
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?;
     }
     Ok(ok)
 }
 
 #[tauri::command]
 fn cmd_lock_master(state: State<'_, AppState>) -> Result<(), String> {
-    let mut guard = state
-        .master_password
-        .lock()
-        .map_err(|_| "State lock poisoned".to_string())?;
-    *guard = None;
+    {
+        let mut l = state
+            .locked
+            .lock()
+            .map_err(|_| "State lock poisoned".to_string())?;
+        *l = true;
+    }
+    {
+        let mut guard = state
+            .master_password
+            .lock()
+            .map_err(|_| "State lock poisoned".to_string())?;
+        *guard = None;
+    }
+    if let Ok(mut map) = state.tab_passwords.lock() {
+        map.clear();
+    }
     Ok(())
 }
 
@@ -219,6 +277,7 @@ async fn cmd_open_file(
     password: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<OpenFileResponse, String> {
+    ensure_unlocked(&state)?;
     let master_clone: Option<Zeroizing<String>> = state
         .master_password
         .lock()
@@ -275,6 +334,7 @@ async fn cmd_save_file(
     kdf_preset: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<SaveFileResponse, String> {
+    ensure_unlocked(&state)?;
     let resolved_pw: Option<Zeroizing<String>> = if !encrypted {
         None
     } else if let Some(pw) = password {
@@ -344,6 +404,7 @@ async fn cmd_archive_file(
     kdf_preset: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<ArchiveFileResponse, String> {
+    ensure_unlocked(&state)?;
     let resolved_pw: Option<Zeroizing<String>> = if !encrypted {
         None
     } else if let Some(pw) = password {
@@ -391,6 +452,7 @@ async fn cmd_list_archived_files(
     archive_folder: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<ArchivedFileEntry>, String> {
+    ensure_unlocked(&state)?;
     let mpw = state
         .master_password
         .lock()
@@ -415,6 +477,7 @@ async fn cmd_unarchive_file(
     overwrite: bool,
     state: State<'_, AppState>,
 ) -> Result<UnarchiveFileResponse, String> {
+    ensure_unlocked(&state)?;
     let mpw = state
         .master_password
         .lock()
@@ -444,6 +507,7 @@ async fn cmd_search_folder(
     include_metadata: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<FolderSearchResult, String> {
+    ensure_unlocked(&state)?;
     let mpw = state
         .master_password
         .lock()

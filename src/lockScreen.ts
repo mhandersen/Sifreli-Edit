@@ -52,8 +52,13 @@ export class LockScreen {
       this.pwInput.focus();
     });
 
+    this.overlay.addEventListener("keydown", (e) => {
+      e.stopPropagation();
+    });
+
     this.unlockBtn.addEventListener("click", () => void this.tryUnlock());
     this.pwInput.addEventListener("keydown", (e) => {
+      e.stopPropagation();
       if (e.key === "Enter") {
         e.preventDefault();
         void this.tryUnlock();
@@ -79,6 +84,7 @@ export class LockScreen {
     this.pwInput.type = "password";
     this.errorEl.textContent = "";
     this.overlay.classList.remove("hidden");
+    document.getElementById("app")?.classList.add("locked-hidden");
     this.canvas.style.display = matrixRain ? "block" : "none";
 
     if (matrixRain) {
@@ -96,6 +102,7 @@ export class LockScreen {
     this.pwInput.value = "";
     this.errorEl.textContent = "";
     this.overlay.classList.add("hidden");
+    document.getElementById("app")?.classList.remove("locked-hidden");
     this.onUnlocked();
   }
 

@@ -142,5 +142,6 @@ pub fn save_settings(settings: &AppSettings) -> Result<(), String> {
     }
     let json = serde_json::to_string_pretty(settings)
         .map_err(|e| format!("Could not serialize settings: {e}"))?;
-    fs::write(&path, json).map_err(|e| format!("Could not write settings: {e}"))
+    crate::file_ops::atomic_write(&path, json.as_bytes())
+        .map_err(|e| format!("Could not write settings: {e}"))
 }

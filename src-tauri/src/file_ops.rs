@@ -1,9 +1,11 @@
 //! Async file I/O, encrypted open/save, and CLI file helpers.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{self, CryptoError, FileMetadata};
@@ -91,6 +93,43 @@ pub enum OpenFileResponse {
     Corrupted { path: String, message: String },
     #[serde(rename = "error")]
     Error { path: String, message: String },
+}
+
+/// Atomically writes `bytes` to `path` by writing & syncing a unique sibling
+/// temporary file first and renaming it over the target.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+
+    let mut rand_bytes = [0u8; 8];
+    rand::thread_rng().fill_bytes(&mut rand_bytes);
+    let suffix: String = rand_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let tmp_path = parent.join(format!(".{fname}.{suffix}.tmp"));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.to_string());
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.to_string());
+    }
+
+    Ok(())
 }
 
 pub fn file_mtime_secs(path: &Path) -> u64 {
@@ -236,7 +275,7 @@ fn write_backup_file(
         }
     }
 
-    fs::write(&backup_path, bytes)
+    atomic_write(&backup_path, bytes)
         .map_err(|e| format!("Could not write backup '{}': {e}", backup_path.display()))?;
     Ok(())
 }
@@ -259,7 +298,7 @@ pub fn save_file_blocking(
     } else {
         content.as_bytes().to_vec()
     };
-    fs::write(path, &bytes).map_err(|e| e.to_string())?;
+    atomic_write(path, &bytes)?;
     let mtime = file_mtime_secs(path);
 
     let mut backup_error = None;
@@ -342,7 +381,7 @@ pub fn archive_file_blocking(
         content.as_bytes().to_vec()
     };
 
-    fs::write(&dest_path, &bytes)
+    atomic_write(&dest_path, &bytes)
         .map_err(|e| format!("Could not write archived file '{}': {e}", dest_path.display()))?;
 
     if move_file && source_path.is_file() {
@@ -551,7 +590,7 @@ pub fn unarchive_file_blocking(
         content.as_bytes().to_vec()
     };
 
-    fs::write(target_path, &bytes)
+    atomic_write(target_path, &bytes)
         .map_err(|e| format!("Could not write restored file '{}': {e}", target_path.display()))?;
 
     let _ = fs::remove_file(archive_path);

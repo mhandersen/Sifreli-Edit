@@ -154,6 +154,16 @@ export const THEMES: Record<string, ThemePalette> = {
   },
 };
 
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+export function sanitizeHexColor(
+  val: string | undefined | null,
+  fallback: string
+): string {
+  const trimmed = (val ?? "").trim();
+  return HEX_COLOR_RE.test(trimmed) ? trimmed : fallback;
+}
+
 export function resolveTheme(
   themeId: string,
   overrides?: Record<string, string>
@@ -162,8 +172,8 @@ export function resolveTheme(
   const merged = { ...base };
   if (overrides) {
     for (const [key, val] of Object.entries(overrides)) {
-      if (key in merged && typeof val === "string" && val) {
-        (merged as Record<string, string>)[key] = val;
+      if (key in merged && typeof val === "string" && HEX_COLOR_RE.test(val.trim())) {
+        (merged as Record<string, string>)[key] = val.trim();
       }
     }
   }
@@ -189,7 +199,8 @@ export function applyThemeToDocument(settings: AppSettings): ThemePalette {
 
   // Marker dot color & toolbar icon colors (3 per skin, or single user override)
   root.style.setProperty("--marker-color", palette.marker_fg);
-  const tbOverride = (settings.toolbar_icon_color || "").trim();
+  const rawTbOverride = (settings.toolbar_icon_color || "").trim();
+  const tbOverride = HEX_COLOR_RE.test(rawTbOverride) ? rawTbOverride : "";
   root.style.setProperty("--toolbar-icon-color", tbOverride || palette.text);
   root.style.setProperty(
     "--toolbar-icon-color-1",

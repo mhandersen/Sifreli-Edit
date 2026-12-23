@@ -2462,6 +2462,10 @@ class SifreliApp {
     this.closeAllMenus();
     this.findReplacePanel.hide();
     this.findInFilesPanel.hide();
+    // Dismiss any open modal dialogs so they cannot sit behind the lock screen
+    document
+      .querySelectorAll<HTMLButtonElement>(".modal-backdrop .modal-close")
+      .forEach((btn) => btn.click());
     await invoke("cmd_lock_master");
     this.masterUnlocked = false;
     this.updateStatusBar();

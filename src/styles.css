@@ -1137,6 +1137,11 @@ input[type="number"]:focus {
   display: none;
 }
 
+.app-shell.locked-hidden {
+  visibility: hidden;
+  pointer-events: none;
+}
+
 .lock-canvas {
   position: absolute;
   inset: 0;

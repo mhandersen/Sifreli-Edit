@@ -2,7 +2,7 @@
 //! 100% compatible with the Python `.sifr` JSON envelope format.
 
 use aes_gcm::{
-    aead::{Aead, KeyInit},
+    aead::{Aead, KeyInit, Payload},
     Aes256Gcm, Nonce,
 };
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -13,16 +13,23 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 pub const FILE_MAGIC: &str = "SIFRELI";
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 pub const KDF_NAME: &str = "Argon2id";
 pub const CIPHER_NAME: &str = "AES-256-GCM";
 
 pub const ARGON2_ITERATIONS: u32 = 3;
 pub const ARGON2_LANES: u32 = 4;
 pub const ARGON2_MEMORY_COST: u32 = 64 * 1024; // 64 MiB in KiB
+pub const MAX_ARGON2_MEMORY_COST: u32 = 512 * 1024; // 512 MiB hard ceiling (DoS guard)
+pub const MAX_ARGON2_ITERATIONS: u32 = 20;
+pub const MAX_ARGON2_LANES: u32 = 16;
 pub const SALT_SIZE: usize = 16;
 pub const NONCE_SIZE: usize = 12;
 pub const KEY_SIZE: usize = 32;
+
+const AAD_BODY_NO_META: &[u8] = b"sifreli:v2:body:meta=0";
+const AAD_BODY_WITH_META: &[u8] = b"sifreli:v2:body:meta=1";
+const AAD_META: &[u8] = b"sifreli:v2:meta";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KdfParams {
@@ -198,11 +205,24 @@ pub fn encrypt_file_with_params(
 
     let key = derive_key(password, &salt, kdf.iterations, kdf.lanes, kdf.memory_cost)?;
 
+    let has_meta = matches!(metadata, Some(m) if !m.is_empty());
+    let body_aad = if has_meta {
+        AAD_BODY_WITH_META
+    } else {
+        AAD_BODY_NO_META
+    };
+
     let cipher = Aes256Gcm::new_from_slice(&*key)
         .map_err(|e| CryptoError::Internal(format!("AES key init failed: {e}")))?;
     let nonce = Nonce::from_slice(&nonce_bytes);
     let ciphertext = cipher
-        .encrypt(nonce, plaintext.as_bytes())
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext.as_bytes(),
+                aad: body_aad,
+            },
+        )
         .map_err(|e| CryptoError::Internal(format!("AES-GCM encrypt failed: {e}")))?;
 
     let (meta_nonce, meta_ciphertext) = match metadata {
@@ -214,12 +234,21 @@ pub fn encrypt_file_with_params(
                     break;
                 }
             }
-            let meta_json = serde_json::to_vec(meta)
-                .map_err(|e| CryptoError::Internal(format!("Metadata JSON serialize failed: {e}")))?;
+            let meta_json = serde_json::to_vec(meta).map_err(|e| {
+                CryptoError::Internal(format!("Metadata JSON serialize failed: {e}"))
+            })?;
             let m_nonce = Nonce::from_slice(&m_nonce_bytes);
             let m_ct = cipher
-                .encrypt(m_nonce, meta_json.as_ref())
-                .map_err(|e| CryptoError::Internal(format!("Metadata AES-GCM encrypt failed: {e}")))?;
+                .encrypt(
+                    m_nonce,
+                    Payload {
+                        msg: meta_json.as_ref(),
+                        aad: AAD_META,
+                    },
+                )
+                .map_err(|e| {
+                    CryptoError::Internal(format!("Metadata AES-GCM encrypt failed: {e}"))
+                })?;
             (Some(BASE64.encode(m_nonce_bytes)), Some(BASE64.encode(m_ct)))
         }
         _ => (None, None),
@@ -276,9 +305,28 @@ pub fn decrypt_file(
             "Missing or invalid Sifreli file header.".into(),
         ));
     }
+    if env.version != FORMAT_VERSION {
+        return Err(CryptoError::CorruptedFile(format!(
+            "Unsupported Sifreli file format version: {}.",
+            env.version
+        )));
+    }
     if env.kdf != KDF_NAME {
         return Err(CryptoError::CorruptedFile(
             "Unsupported key derivation function.".into(),
+        ));
+    }
+    if env.memory_cost > MAX_ARGON2_MEMORY_COST
+        || env.iterations > MAX_ARGON2_ITERATIONS
+        || env.lanes > MAX_ARGON2_LANES
+    {
+        return Err(CryptoError::CorruptedFile(
+            "KDF parameters exceed safe limits.".into(),
+        ));
+    }
+    if env.meta_nonce.is_some() != env.meta_ciphertext.is_some() {
+        return Err(CryptoError::CorruptedFile(
+            "Incomplete encrypted metadata fields.".into(),
         ));
     }
 
@@ -303,13 +351,26 @@ pub fn decrypt_file(
         ));
     }
 
+    let has_meta = env.meta_nonce.is_some() && env.meta_ciphertext.is_some();
+    let body_aad = if has_meta {
+        AAD_BODY_WITH_META
+    } else {
+        AAD_BODY_NO_META
+    };
+
     let key = derive_key(password, &salt, env.iterations, env.lanes, env.memory_cost)?;
     let cipher = Aes256Gcm::new_from_slice(&*key)
         .map_err(|e| CryptoError::Internal(format!("AES key init failed: {e}")))?;
     let nonce = Nonce::from_slice(&nonce_bytes);
 
     let plaintext_bytes = cipher
-        .decrypt(nonce, ciphertext.as_ref())
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ciphertext.as_ref(),
+                aad: body_aad,
+            },
+        )
         .map_err(|_| CryptoError::WrongPassword)?;
 
     let text = String::from_utf8(plaintext_bytes)
@@ -328,7 +389,13 @@ pub fn decrypt_file(
             }
             let m_nonce = Nonce::from_slice(&mn_bytes);
             let m_plain = cipher
-                .decrypt(m_nonce, mc_bytes.as_ref())
+                .decrypt(
+                    m_nonce,
+                    Payload {
+                        msg: mc_bytes.as_ref(),
+                        aad: AAD_META,
+                    },
+                )
                 .map_err(|_| CryptoError::WrongPassword)?;
             serde_json::from_slice::<FileMetadata>(&m_plain)
                 .map_err(|_| CryptoError::CorruptedFile("Invalid encrypted metadata JSON.".into()))?
@@ -464,13 +531,59 @@ mod tests {
     }
 
     #[test]
-    fn decrypt_python_sifr_fixture_if_present() {
-        let fixture = std::path::Path::new("py_compat_test.sifr");
-        if fixture.is_file() {
-            let raw = std::fs::read(fixture).expect("read fixture");
-            assert!(is_sifr_payload(&raw));
-            let text = decrypt_text(&raw, "PythonRust2026!").expect("decrypt python fixture");
-            assert_eq!(text, "Cross-compat Python -> Rust æøå 🔒");
-        }
+    fn rejects_oversized_kdf_params() {
+        let raw = encrypt_text("safe text", "pw").unwrap();
+        let mut val: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        val["memory_cost"] = serde_json::json!(4 * 1024 * 1024); // 4 GiB DoS attempt
+        let malicious = serde_json::to_vec(&val).unwrap();
+        assert!(matches!(
+            decrypt_file(&malicious, "pw"),
+            Err(CryptoError::CorruptedFile(_))
+        ));
+
+        let mut val2: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        val2["iterations"] = serde_json::json!(500);
+        let malicious2 = serde_json::to_vec(&val2).unwrap();
+        assert!(matches!(
+            decrypt_file(&malicious2, "pw"),
+            Err(CryptoError::CorruptedFile(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_metadata_strip_and_ciphertext_swap() {
+        let meta = FileMetadata {
+            author: "MHA".into(),
+            description: "Archived secret".into(),
+            tags: vec!["top".into()],
+            archived: true,
+            archived_at: Some(1_735_000_000),
+            original_path: Some(r"C:\Work\a.sifr".into()),
+        };
+        let raw = encrypt_file("Body content", Some(&meta), "StrongPw!").unwrap();
+
+        // 1. Strip metadata fields -> AAD mismatch must fail decryption
+        let mut stripped: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        stripped.as_object_mut().unwrap().remove("meta_nonce");
+        stripped.as_object_mut().unwrap().remove("meta_ciphertext");
+        let stripped_bytes = serde_json::to_vec(&stripped).unwrap();
+        assert_eq!(
+            decrypt_file(&stripped_bytes, "StrongPw!"),
+            Err(CryptoError::WrongPassword)
+        );
+
+        // 2. Swap body ciphertext/nonce with metadata ciphertext/nonce -> AAD mismatch must fail
+        let mut swapped: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let bn = swapped["nonce"].clone();
+        let bc = swapped["ciphertext"].clone();
+        swapped["nonce"] = swapped["meta_nonce"].clone();
+        swapped["ciphertext"] = swapped["meta_ciphertext"].clone();
+        swapped["meta_nonce"] = bn;
+        swapped["meta_ciphertext"] = bc;
+        let swapped_bytes = serde_json::to_vec(&swapped).unwrap();
+        assert_eq!(
+            decrypt_file(&swapped_bytes, "StrongPw!"),
+            Err(CryptoError::WrongPassword)
+        );
     }
 }

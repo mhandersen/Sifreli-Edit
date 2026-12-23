@@ -45,7 +45,10 @@ export function printDocument(opts: PrintDocumentOptions): void {
   const topMargin = showHeader ? Math.max(mt, 1.4) : mt;
   const bottomMargin = showFooter ? Math.max(mb, 1.4) : mb;
 
-  const textColor = ignoreTextColor ? "#000000" : opts.editorTextColor || "#000000";
+  const safeEditorColor = /^#[0-9a-fA-F]{6}$/.test((opts.editorTextColor || "").trim())
+    ? opts.editorTextColor.trim()
+    : "#000000";
+  const textColor = ignoreTextColor ? "#000000" : safeEditorColor;
   const headerLeft = escapeCssString(opts.title);
   const headerRight = escapeCssString(formatPrintTimestamp(new Date()));
 
