@@ -181,18 +181,17 @@ class SifreliApp {
     this.setupWheelZoom();
     this.setupAutoLockTimer();
 
-    // Suppress default browser context menu on app chrome (keep normal menu inside editor/inputs)
-    for (const chromeEl of [
-      this.menubarEl,
-      this.toolbarEl,
-      this.tabbarEl,
-      this.rulerBarEl,
-      document.getElementById("statusbar"),
-    ]) {
-      chromeEl?.addEventListener("contextmenu", (e) => {
-        e.preventDefault();
-      });
-    }
+    // Suppress native WebView2 browser context menu everywhere except editable text inputs
+    document.addEventListener("contextmenu", (e) => {
+      const target = e.target as HTMLElement | null;
+      const editableInput = target?.closest(
+        'textarea, input:not([type]), input[type="text"], input[type="password"], input[type="search"], input[type="number"]'
+      );
+      if (editableInput && !target?.closest(".lock-overlay")) {
+        return;
+      }
+      e.preventDefault();
+    });
     this.editorHostEl.addEventListener("contextmenu", (e) => {
       e.preventDefault();
       e.stopPropagation();
