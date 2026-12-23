@@ -3,7 +3,12 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { showAboutDialog } from "./dialogs/aboutDialog";
-import { showMessageDialog, showUnsavedDialog } from "./dialogs/confirmDialog";
+import { formatTimestamp, showArchiveDialog } from "./dialogs/archiveDialog";
+import {
+  showConfirmDialog,
+  showMessageDialog,
+  showUnsavedDialog,
+} from "./dialogs/confirmDialog";
 import { showFileInfoDialog } from "./dialogs/fileInfoDialog";
 import { FindInFilesPanel } from "./dialogs/findInFilesDialog";
 import { FindReplacePanel } from "./dialogs/findReplaceDialog";
@@ -27,9 +32,12 @@ import {
   MONOSPACE_FONTS,
   emptyFileMetadata,
   type AppSettings,
+  type ArchiveFileResponse,
+  type ArchivedFileEntry,
   type OpenFileResponse,
   type SaveFileResponse,
   type TabDoc,
+  type UnarchiveFileResponse,
 } from "./types";
 
 const FILE_EXTENSION = ".sifr";
@@ -135,6 +143,9 @@ class SifreliApp {
       onRedo: () => this.editor.redo(),
       onFind: () => this.showFindDialog(false),
       onReplace: () => this.showFindDialog(true),
+      onArchiveFile: () => void this.archiveActiveFile(),
+      onUnarchiveFile: () => void this.unarchiveActiveTab(),
+      onSearchArchive: () => void this.searchArchive(),
       onGeneratePassword: () => void this.openGeneratePassword(),
       onSettings: () => void this.openSettings(),
       onLock: () => void this.lockEditor(),
@@ -236,6 +247,19 @@ class SifreliApp {
     this.updateRulerAndIndicator();
   }
 
+  private isArchivedTab(tab: TabDoc | null): boolean {
+    if (!tab) return false;
+    if (tab.metadata?.archived) return true;
+    const archDir = (this.settings.archive_folder || "")
+      .trim()
+      .replace(/[\\/]+$/, "")
+      .toLowerCase();
+    if (!archDir || !tab.filePath) return false;
+    const normPath = tab.filePath.replace(/\//g, "\\").toLowerCase();
+    const normArch = archDir.replace(/\//g, "\\");
+    return normPath.startsWith(`${normArch}\\`);
+  }
+
   private autoMasterActive(): boolean {
     return Boolean(
       this.settings.master_password_enabled &&
@@ -291,7 +315,7 @@ class SifreliApp {
     if (!tab) return;
     this.activeTabId = tab.id;
     this.suppressingDirty = true;
-    this.editor.setState(tab.editorState);
+    this.editor.setState(tab.editorState, this.isArchivedTab(tab));
     this.suppressingDirty = false;
     this.renderTabs();
     this.applyEditorFont();
@@ -313,13 +337,22 @@ class SifreliApp {
   private renderTabs(): void {
     this.tabbarEl.innerHTML = "";
     for (const tab of this.tabs) {
+      const isArch = this.isArchivedTab(tab);
       const btn = document.createElement("div");
-      btn.className = `tab-btn${tab.id === this.activeTabId ? " active" : ""}`;
+      btn.className = `tab-btn${tab.id === this.activeTabId ? " active" : ""}${isArch ? " archived" : ""}`;
       btn.setAttribute("role", "tab");
-      btn.title = tab.filePath ?? this.tabName(tab);
+      btn.title = isArch
+        ? `${tab.filePath ?? this.tabName(tab)} (Archived — Read-Only)`
+        : tab.filePath ?? this.tabName(tab);
 
       const prefix = tab.isModified ? "● " : "";
-      const badge = tab.filePath ? (tab.isEncrypted ? "🔒 " : "⚠ ") : "";
+      const badge = isArch
+        ? "📦 "
+        : tab.filePath
+          ? tab.isEncrypted
+            ? "🔒 "
+            : "⚠ "
+          : "";
       const label = document.createElement("span");
       label.textContent = `${prefix}${badge}${this.tabName(tab)}`;
 
@@ -361,6 +394,8 @@ class SifreliApp {
     const tab = this.activeTab();
     if (!tab || !tab.filePath) {
       this.statusDocEl.textContent = "New Document";
+    } else if (this.isArchivedTab(tab)) {
+      this.statusDocEl.textContent = "📦 Archived (Read-Only)";
     } else if (tab.isEncrypted) {
       this.statusDocEl.textContent = "🔒 Encrypted (.sifr)";
     } else {
@@ -379,6 +414,8 @@ class SifreliApp {
           this.settings.master_password_verifier
       )
     );
+    const isArch = this.isArchivedTab(tab);
+    this.toolbar?.setArchiveState(Boolean(tab) && !isArch, isArch);
   }
 
   public async closeTab(tabId: string): Promise<boolean> {
@@ -512,7 +549,10 @@ class SifreliApp {
     }
   }
 
-  public async openFilePath(filePath: string): Promise<TabDoc | null> {
+  public async openFilePath(
+    filePath: string,
+    initialPassword: string | null = null
+  ): Promise<TabDoc | null> {
     const existing = this.tabs.find(
       (t) => t.filePath && t.filePath.toLowerCase() === filePath.toLowerCase()
     );
@@ -526,7 +566,7 @@ class SifreliApp {
     let resp = await invoke<OpenFileResponse>("cmd_open_file", {
       tabId: tempTabId,
       path: filePath,
-      password: null,
+      password: initialPassword,
     });
 
     let masterFailed = false;
@@ -602,11 +642,12 @@ class SifreliApp {
     tab.isModified = false;
     tab.mtime = resp.mtime;
     tab.metadata = resp.metadata ?? emptyFileMetadata();
-    tab.editorState = this.editor.createState(resp.content);
+    const archivedReadOnly = this.isArchivedTab(tab);
+    tab.editorState = this.editor.createState(resp.content, archivedReadOnly);
 
     this.activeTabId = tab.id;
     this.suppressingDirty = true;
-    this.editor.setState(tab.editorState);
+    this.editor.setState(tab.editorState, archivedReadOnly);
     this.suppressingDirty = false;
     this.renderTabs();
     this.updateWindowTitle();
@@ -620,6 +661,14 @@ class SifreliApp {
   }
 
   public async saveTab(tab: TabDoc, forceSaveAs: boolean): Promise<boolean> {
+    if (!forceSaveAs && this.isArchivedTab(tab)) {
+      this.toast.show(
+        "Archived files are read-only. Use Unarchive or Save As... to edit.",
+        "info",
+        3800
+      );
+      return false;
+    }
     this.saveActiveStateToTab();
     const enforce = Boolean(this.settings.enforce_encryption);
     const isFirstSave = tab.filePath === null;
@@ -701,6 +750,15 @@ class SifreliApp {
       }
     }
 
+    const saveMeta =
+      forceSaveAs && this.isArchivedTab(tab)
+        ? {
+            author: tab.metadata.author,
+            description: tab.metadata.description,
+            tags: [...tab.metadata.tags],
+          }
+        : tab.metadata;
+
     try {
       const saveRes = await invoke<SaveFileResponse>("cmd_save_file", {
         tabId: tab.id,
@@ -715,12 +773,16 @@ class SifreliApp {
           folder: this.settings.backup_folder || "",
           suffix: this.settings.backup_filename_suffix || "",
         },
-        metadata: tab.metadata,
+        metadata: saveMeta,
       });
       tab.filePath = targetPath;
       tab.isEncrypted = saveEncrypted;
       tab.isModified = false;
       tab.mtime = saveRes.mtime;
+      tab.metadata = saveMeta;
+      if (tab.id === this.activeTabId) {
+        this.editor.setReadOnly(this.isArchivedTab(tab));
+      }
       this.renderTabs();
       this.updateWindowTitle();
       this.updateStatusBar();
@@ -1315,6 +1377,31 @@ class SifreliApp {
       drop.innerHTML = "";
       addMenuItem(drop, "Settings...", "Ctrl+,", () => void this.openSettings());
       addMenuSep(drop);
+      const hasTab = Boolean(this.activeTab());
+      const isAlreadyArchived = this.isArchivedTab(this.activeTab());
+      addMenuItem(
+        drop,
+        "Archive File",
+        "",
+        () => void this.archiveActiveFile(),
+        !hasTab || isAlreadyArchived
+      );
+      if (isAlreadyArchived) {
+        addMenuItem(
+          drop,
+          "Unarchive File",
+          "",
+          () => void this.unarchiveActiveTab()
+        );
+      }
+      addMenuItem(drop, "Search Archive...", "", () => void this.searchArchive());
+      addMenuItem(
+        drop,
+        "View Archived Files...",
+        "",
+        () => void this.viewArchivedFiles()
+      );
+      addMenuSep(drop);
       const canLock = Boolean(
         this.settings.master_password_enabled &&
           this.settings.master_password_verifier
@@ -1861,6 +1948,257 @@ class SifreliApp {
     }
 
     ctx.restore();
+  }
+
+  private async archiveActiveFile(): Promise<void> {
+    const archiveFolder = (this.settings.archive_folder || "").trim();
+    if (!archiveFolder) {
+      await showMessageDialog(
+        "Archive File",
+        "Please configure an Archive folder in Settings → Files first."
+      );
+      return;
+    }
+
+    const tab = this.activeTab();
+    if (!tab) return;
+    if (this.isArchivedTab(tab)) {
+      await showMessageDialog("Archive File", "This file is already archived.");
+      return;
+    }
+
+    const moveFile = this.settings.archive_move_file !== false;
+    const actionDesc = moveFile
+      ? `Are you sure you want to move '${this.tabName(tab)}' to the archive?\n\nArchive folder: ${archiveFolder}\n\nThe file will be removed from its current location and closed in the editor.`
+      : `Are you sure you want to copy '${this.tabName(tab)}' to the archive?\n\nArchive folder: ${archiveFolder}`;
+    const confirmed = await showConfirmDialog(
+      "Archive File",
+      actionDesc,
+      "Archive",
+      "Cancel"
+    );
+    if (!confirmed) return;
+
+    this.saveActiveStateToTab();
+
+    // Ensure the file is saved on disk before archiving
+    if (!tab.filePath || tab.isModified) {
+      const saved = await this.saveTab(tab, false);
+      if (!saved || !tab.filePath) return;
+    }
+
+    const sourcePath = tab.filePath;
+    const content =
+      tab.id === this.activeTabId
+        ? this.editor.getText()
+        : tab.editorState.doc.toString();
+
+    let explicitPassword: string | null = null;
+    let useMaster = false;
+    let useSessionPassword = false;
+
+    if (tab.isEncrypted) {
+      const hasSession = await invoke<boolean>("cmd_has_tab_password", {
+        tabId: tab.id,
+      });
+      if (hasSession) {
+        useSessionPassword = true;
+      } else if (this.autoMasterActive()) {
+        useMaster = true;
+      } else {
+        const dlg = await showPasswordDialog({
+          title: "Archive Password",
+          prompt: `Enter the password to archive '${basename(sourcePath)}':`,
+          confirm: false,
+          allowUseMaster: this.masterUnlocked,
+        });
+        if (!dlg.accepted) return;
+        if (dlg.useMaster) useMaster = true;
+        else explicitPassword = dlg.password;
+      }
+    }
+
+    const runArchive = (overwrite: boolean) =>
+      invoke<ArchiveFileResponse>("cmd_archive_file", {
+        tabId: tab.id,
+        sourcePath,
+        content,
+        encrypted: tab.isEncrypted,
+        password: explicitPassword,
+        useMaster,
+        useSessionPassword,
+        metadata: tab.metadata,
+        archiveFolder,
+        moveFile,
+        overwrite,
+      });
+
+    try {
+      let res = await runArchive(false);
+      if (res.status === "exists") {
+        const writtenAt = formatTimestamp(res.existing_mtime) || "Unknown date";
+        const ok = await showConfirmDialog(
+          "Archive File Already Exists",
+          `A file named '${basename(res.archive_path)}' already exists in the archive folder.\n\nExisting archived file was written: ${writtenAt}\n\nDo you want to overwrite it?`,
+          "Overwrite",
+          "Abort"
+        );
+        if (!ok) return;
+        res = await runArchive(true);
+      }
+
+      if (res.status === "archived") {
+        if (moveFile) {
+          this.settings.recent_files = (this.settings.recent_files || []).filter(
+            (p) => p.toLowerCase() !== sourcePath.toLowerCase()
+          );
+          await this.saveSettingsNow();
+          tab.isModified = false;
+          await this.closeTab(tab.id);
+          this.toast.show(`Moved '${basename(sourcePath)}' to archive.`, "success");
+        } else {
+          this.toast.show(`Copied '${basename(sourcePath)}' to archive.`, "success");
+        }
+      }
+    } catch (err) {
+      await showMessageDialog("Archive File", String(err));
+    }
+  }
+
+  private async searchArchive(): Promise<void> {
+    const archiveFolder = (this.settings.archive_folder || "").trim();
+    if (!archiveFolder) {
+      await showMessageDialog(
+        "Search Archive",
+        "Please configure an Archive folder in Settings → Files first."
+      );
+      return;
+    }
+    this.findInFilesPanel.showForFolder(archiveFolder, true);
+  }
+
+  private async viewArchivedFiles(): Promise<void> {
+    const archiveFolder = (this.settings.archive_folder || "").trim();
+    if (!archiveFolder) {
+      await showMessageDialog(
+        "View Archived Files",
+        "Please configure an Archive folder in Settings → Files first."
+      );
+      return;
+    }
+
+    await showArchiveDialog({
+      archiveFolder,
+      onOpen: async (entry) => {
+        await this.openFilePath(entry.path);
+      },
+      onUnarchive: (entry) => this.unarchiveEntry(entry),
+    });
+  }
+
+  private async unarchiveActiveTab(): Promise<void> {
+    const tab = this.activeTab();
+    if (!tab || !tab.filePath || !this.isArchivedTab(tab)) return;
+    await this.unarchiveEntry({
+      path: tab.filePath,
+      file_name: basename(tab.filePath),
+      author: tab.metadata.author || "",
+      archived_at: tab.metadata.archived_at || tab.mtime,
+      mtime: tab.mtime,
+      size: 0,
+      original_path: tab.metadata.original_path ?? null,
+      tags: tab.metadata.tags || [],
+      is_encrypted: tab.isEncrypted,
+      locked: false,
+    });
+  }
+
+  private async unarchiveEntry(entry: ArchivedFileEntry): Promise<boolean> {
+    let password: string | null = null;
+    let targetOverride: string | null = null;
+    let overwrite = false;
+
+    while (true) {
+      try {
+        const res = await invoke<UnarchiveFileResponse>("cmd_unarchive_file", {
+          archivePath: entry.path,
+          password,
+          targetOverride,
+          overwrite,
+        });
+
+        if (res.status === "unarchived") {
+          // If the archived copy was open in a tab, close it
+          const openArch = this.tabs.find(
+            (t) => t.filePath && t.filePath.toLowerCase() === entry.path.toLowerCase()
+          );
+          if (openArch && !openArch.isModified) {
+            await this.closeTab(openArch.id);
+          }
+          await this.openFilePath(res.restored_path, password);
+          this.toast.show(
+            `Restored '${basename(res.restored_path)}' to ${res.restored_path}`,
+            "success",
+            4500
+          );
+          return true;
+        }
+
+        if (res.status === "need_password" || res.status === "wrong_password") {
+          if (res.status === "wrong_password") {
+            await showMessageDialog(
+              "Decryption Failed",
+              `Could not decrypt '${entry.file_name}'.\n\nThe password is incorrect or the file has been tampered with.`
+            );
+          }
+          const prompt =
+            res.status === "need_password" && res.master_failed
+              ? `The Master Password could not decrypt '${entry.file_name}'.\nEnter the file's password to unarchive:`
+              : `Enter the password to unarchive '${entry.file_name}':`;
+          const dlg = await showPasswordDialog({
+            title: "Enter Password",
+            prompt,
+            confirm: false,
+            allowUseMaster: false,
+          });
+          if (!dlg.accepted) return false;
+          password = dlg.password;
+          continue;
+        }
+
+        if (res.status === "need_target_path") {
+          const workDir = (this.settings.working_folder || "")
+            .trim()
+            .replace(/[\\/]+$/, "");
+          const defPath = workDir
+            ? `${workDir}\\${entry.file_name}`
+            : entry.file_name;
+          const chosen = await saveDialog({
+            title: "Choose Restore Location",
+            defaultPath: defPath,
+          });
+          if (!chosen) return false;
+          targetOverride = chosen;
+          continue;
+        }
+
+        if (res.status === "exists") {
+          const writtenAt = formatTimestamp(res.existing_mtime) || "Unknown date";
+          const ok = await showConfirmDialog(
+            "Destination File Already Exists",
+            `A file already exists at:\n${res.target_path}\n\nExisting file was written: ${writtenAt}\n\nDo you want to overwrite it?`,
+            "Overwrite",
+            "Abort"
+          );
+          if (!ok) return false;
+          overwrite = true;
+          continue;
+        }
+      } catch (err) {
+        await showMessageDialog("Unarchive Failed", String(err));
+        return false;
+      }
+    }
   }
 
   private async openSettings(): Promise<void> {

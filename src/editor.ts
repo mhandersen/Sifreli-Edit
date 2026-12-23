@@ -246,6 +246,7 @@ export class SifreliEditor {
   private readonly lineNumbersComp = new Compartment();
   private readonly cursorIndicatorComp = new Compartment();
   private readonly fontComp = new Compartment();
+  private readonly readOnlyComp = new Compartment();
   private readonly callbacks: EditorCallbacks;
   private showLineNumbers: boolean;
   private showCursorIndicator: boolean;
@@ -287,7 +288,7 @@ export class SifreliEditor {
     });
   }
 
-  public createState(text: string): EditorState {
+  public createState(text: string, readOnly = false): EditorState {
     return EditorState.create({
       doc: text,
       extensions: [
@@ -305,6 +306,7 @@ export class SifreliEditor {
         ),
         this.lineNumbersComp.of(this.showLineNumbers ? lineNumbers() : []),
         this.fontComp.of(this.fontExtension()),
+        this.readOnlyComp.of(EditorState.readOnly.of(readOnly)),
         keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap]),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
@@ -318,7 +320,7 @@ export class SifreliEditor {
     });
   }
 
-  public setState(state: EditorState): void {
+  public setState(state: EditorState, readOnly = false): void {
     this.view.setState(state);
     this.view.dispatch({
       effects: [
@@ -329,9 +331,20 @@ export class SifreliEditor {
           this.showLineNumbers ? lineNumbers() : []
         ),
         this.fontComp.reconfigure(this.fontExtension()),
+        this.readOnlyComp.reconfigure(EditorState.readOnly.of(readOnly)),
       ],
     });
     this.emitCursor(this.view.state);
+  }
+
+  public setReadOnly(readOnly: boolean): void {
+    this.view.dispatch({
+      effects: this.readOnlyComp.reconfigure(EditorState.readOnly.of(readOnly)),
+    });
+  }
+
+  public isReadOnly(): boolean {
+    return this.view.state.readOnly;
   }
 
   public getState(): EditorState {
@@ -445,6 +458,7 @@ export class SifreliEditor {
   }
 
   public async cut(): Promise<void> {
+    if (this.view.state.readOnly) return;
     const sel = this.getSelectedText();
     if (!sel) return;
     try {
@@ -457,6 +471,7 @@ export class SifreliEditor {
   }
 
   public async paste(): Promise<void> {
+    if (this.view.state.readOnly) return;
     try {
       const text = await navigator.clipboard.readText();
       if (text !== undefined) {
@@ -471,6 +486,7 @@ export class SifreliEditor {
   public convertSelection(
     mode: "upper" | "lower" | "invert" | "capitalize"
   ): void {
+    if (this.view.state.readOnly) return;
     const state = this.view.state;
     const transform = (s: string): string => {
       switch (mode) {
@@ -503,6 +519,7 @@ export class SifreliEditor {
   }
 
   public insertTextAtCursors(text: string): void {
+    if (this.view.state.readOnly) return;
     const state = this.view.state;
     const tr = state.changeByRange((range) => ({
       changes: { from: range.from, to: range.to, insert: text },
@@ -681,6 +698,7 @@ export class SifreliEditor {
     replacement: string,
     opts: SearchOptions
   ): boolean {
+    if (this.view.state.readOnly) return false;
     if (!query) return false;
     const main = this.view.state.selection.main;
     const selected = main.empty
@@ -704,6 +722,7 @@ export class SifreliEditor {
     replacement: string,
     opts: { caseSensitive: boolean; wholeWord: boolean }
   ): number {
+    if (this.view.state.readOnly) return 0;
     const matches = findAllMatchRanges(
       this.getText(),
       query,

@@ -12,7 +12,10 @@ use tauri::State;
 use zeroize::Zeroizing;
 
 use crate::crypto::{FileMetadata, MasterVerifier, CIPHER_NAME, KDF_NAME};
-use crate::file_ops::{BackupOptions, OpenFileResponse, SaveFileResponse};
+use crate::file_ops::{
+    ArchiveFileResponse, ArchivedFileEntry, BackupOptions, OpenFileResponse, SaveFileResponse,
+    UnarchiveFileResponse,
+};
 use crate::search::FolderSearchResult;
 use crate::settings::AppSettings;
 
@@ -324,6 +327,111 @@ async fn cmd_save_file(
 }
 
 #[tauri::command]
+async fn cmd_archive_file(
+    tab_id: String,
+    source_path: String,
+    content: String,
+    encrypted: bool,
+    password: Option<String>,
+    use_master: bool,
+    use_session_password: bool,
+    metadata: FileMetadata,
+    archive_folder: String,
+    move_file: bool,
+    overwrite: bool,
+    state: State<'_, AppState>,
+) -> Result<ArchiveFileResponse, String> {
+    let resolved_pw: Option<Zeroizing<String>> = if !encrypted {
+        None
+    } else if let Some(pw) = password {
+        Some(Zeroizing::new(pw))
+    } else if use_master {
+        state
+            .master_password
+            .lock()
+            .map_err(|_| "State lock poisoned".to_string())?
+            .clone()
+    } else if use_session_password {
+        state
+            .tab_passwords
+            .lock()
+            .map_err(|_| "State lock poisoned".to_string())?
+            .get(&tab_id)
+            .cloned()
+    } else {
+        None
+    };
+
+    if encrypted && resolved_pw.is_none() {
+        return Err("Missing encryption password.".to_string());
+    }
+
+    tauri::async_runtime::spawn_blocking(move || {
+        file_ops::archive_file_blocking(
+            &source_path,
+            &content,
+            encrypted,
+            resolved_pw.as_deref().map(|s| s.as_str()),
+            &metadata,
+            &archive_folder,
+            move_file,
+            overwrite,
+        )
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn cmd_list_archived_files(
+    archive_folder: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<ArchivedFileEntry>, String> {
+    let mpw = state
+        .master_password
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?
+        .clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        file_ops::list_archived_files_blocking(
+            &archive_folder,
+            mpw.as_deref().map(|s| s.as_str()),
+        )
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn cmd_unarchive_file(
+    archive_path: String,
+    password: Option<String>,
+    target_override: Option<String>,
+    overwrite: bool,
+    state: State<'_, AppState>,
+) -> Result<UnarchiveFileResponse, String> {
+    let mpw = state
+        .master_password
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?
+        .clone();
+    let explicit_pw = password.map(Zeroizing::new);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        file_ops::unarchive_file_blocking(
+            &archive_path,
+            explicit_pw.as_deref().map(|s| s.as_str()),
+            mpw.as_deref().map(|s| s.as_str()),
+            target_override.as_deref(),
+            overwrite,
+        )
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
 async fn cmd_search_folder(
     folder: String,
     query: String,
@@ -392,6 +500,9 @@ pub fn run() {
             cmd_has_tab_password,
             cmd_open_file,
             cmd_save_file,
+            cmd_archive_file,
+            cmd_list_archived_files,
+            cmd_unarchive_file,
             cmd_search_folder,
             cmd_format_now,
             cmd_exit_app,

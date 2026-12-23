@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +19,53 @@ pub struct BackupOptions {
 pub struct SaveFileResponse {
     pub mtime: u64,
     pub backup_error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "status")]
+pub enum ArchiveFileResponse {
+    #[serde(rename = "archived")]
+    Archived {
+        archive_path: String,
+        archived_at: u64,
+    },
+    #[serde(rename = "exists")]
+    Exists {
+        archive_path: String,
+        existing_mtime: u64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ArchivedFileEntry {
+    pub path: String,
+    pub file_name: String,
+    pub author: String,
+    pub archived_at: u64,
+    pub mtime: u64,
+    pub size: u64,
+    pub original_path: Option<String>,
+    pub tags: Vec<String>,
+    pub is_encrypted: bool,
+    pub locked: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "status")]
+pub enum UnarchiveFileResponse {
+    #[serde(rename = "unarchived")]
+    Unarchived { restored_path: String },
+    #[serde(rename = "exists")]
+    Exists {
+        target_path: String,
+        existing_mtime: u64,
+    },
+    #[serde(rename = "need_password")]
+    NeedPassword { path: String, master_failed: bool },
+    #[serde(rename = "wrong_password")]
+    WrongPassword { path: String },
+    #[serde(rename = "need_target_path")]
+    NeedTargetPath { path: String },
 }
 
 #[derive(Debug, Serialize)]
@@ -231,6 +278,283 @@ pub fn save_file_blocking(
     })
 }
 
+pub fn archive_file_blocking(
+    source_path_str: &str,
+    content: &str,
+    encrypted: bool,
+    password: Option<&str>,
+    metadata: &FileMetadata,
+    archive_folder: &str,
+    move_file: bool,
+    overwrite: bool,
+) -> Result<ArchiveFileResponse, String> {
+    let folder_trimmed = archive_folder.trim();
+    if folder_trimmed.is_empty() {
+        return Err("Archive folder is not configured in Settings → Files.".to_string());
+    }
+
+    let source_path = Path::new(source_path_str);
+    let file_name = source_path
+        .file_name()
+        .ok_or_else(|| "Could not determine filename to archive.".to_string())?;
+
+    let dest_dir = Path::new(folder_trimmed);
+    fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("Could not access archive folder '{folder_trimmed}': {e}"))?;
+
+    let dest_path = dest_dir.join(file_name);
+
+    // Prevent archiving onto the exact same file path
+    if let (Ok(canon_src), Ok(canon_dir)) = (fs::canonicalize(source_path), fs::canonicalize(dest_dir))
+    {
+        if canon_src == canon_dir.join(file_name) {
+            return Err("This file is already located in the archive folder.".to_string());
+        }
+    }
+
+    if dest_path.exists() && !overwrite {
+        return Ok(ArchiveFileResponse::Exists {
+            archive_path: dest_path.to_string_lossy().into_owned(),
+            existing_mtime: file_mtime_secs(&dest_path),
+        });
+    }
+
+    let archived_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let mut archived_meta = metadata.clone();
+    archived_meta.archived = true;
+    archived_meta.archived_at = Some(archived_at);
+    archived_meta.original_path = Some(source_path_str.to_string());
+
+    let bytes: Vec<u8> = if encrypted {
+        let pw = password.ok_or_else(|| "Missing encryption password.".to_string())?;
+        crypto::encrypt_file(content, Some(&archived_meta), pw).map_err(|e| e.to_string())?
+    } else {
+        content.as_bytes().to_vec()
+    };
+
+    fs::write(&dest_path, &bytes)
+        .map_err(|e| format!("Could not write archived file '{}': {e}", dest_path.display()))?;
+
+    if move_file && source_path.is_file() {
+        fs::remove_file(source_path)
+            .map_err(|e| format!("Archived file was written, but could not remove original: {e}"))?;
+    }
+
+    Ok(ArchiveFileResponse::Archived {
+        archive_path: dest_path.to_string_lossy().into_owned(),
+        archived_at,
+    })
+}
+
+pub fn list_archived_files_blocking(
+    archive_folder: &str,
+    master_password: Option<&str>,
+) -> Result<Vec<ArchivedFileEntry>, String> {
+    let folder_trimmed = archive_folder.trim();
+    if folder_trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dir = Path::new(folder_trimmed);
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+
+    let mut entries = Vec::new();
+    let rd = fs::read_dir(dir)
+        .map_err(|e| format!("Could not read archive folder '{folder_trimmed}': {e}"))?;
+
+    for item in rd.filter_map(|e| e.ok()) {
+        let path = item.path();
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext != "sifr" && ext != "txt" {
+            continue;
+        }
+
+        let fs_meta = fs::metadata(&path).ok();
+        let size = fs_meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let mtime = file_mtime_secs(&path);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let path_str = path.to_string_lossy().into_owned();
+
+        let raw = fs::read(&path).unwrap_or_default();
+        let is_sifr = ext == "sifr" || crypto::is_sifr_payload(&raw);
+
+        if is_sifr {
+            if let Some(mpw) = master_password {
+                if let Ok((_, fm)) = crypto::decrypt_file(&raw, mpw) {
+                    entries.push(ArchivedFileEntry {
+                        path: path_str,
+                        file_name,
+                        author: fm.author,
+                        archived_at: fm.archived_at.unwrap_or(mtime),
+                        mtime,
+                        size,
+                        original_path: fm.original_path,
+                        tags: fm.tags,
+                        is_encrypted: true,
+                        locked: false,
+                    });
+                    continue;
+                }
+            }
+            entries.push(ArchivedFileEntry {
+                path: path_str,
+                file_name,
+                author: String::new(),
+                archived_at: mtime,
+                mtime,
+                size,
+                original_path: None,
+                tags: Vec::new(),
+                is_encrypted: true,
+                locked: true,
+            });
+        } else {
+            entries.push(ArchivedFileEntry {
+                path: path_str,
+                file_name,
+                author: String::new(),
+                archived_at: mtime,
+                mtime,
+                size,
+                original_path: None,
+                tags: Vec::new(),
+                is_encrypted: false,
+                locked: false,
+            });
+        }
+    }
+
+    entries.sort_by(|a, b| b.archived_at.cmp(&a.archived_at));
+    Ok(entries)
+}
+
+pub fn unarchive_file_blocking(
+    archive_path_str: &str,
+    explicit_password: Option<&str>,
+    master_password: Option<&str>,
+    target_override: Option<&str>,
+    overwrite: bool,
+) -> Result<UnarchiveFileResponse, String> {
+    let archive_path = Path::new(archive_path_str);
+    let raw = fs::read(archive_path)
+        .map_err(|e| format!("Could not read archived file: {e}"))?;
+
+    let is_sifr = archive_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("sifr"))
+        .unwrap_or(false)
+        || crypto::is_sifr_payload(&raw);
+
+    let (content, mut metadata, used_password): (String, FileMetadata, Option<String>) = if is_sifr {
+        if let Some(pw) = explicit_password {
+            match crypto::decrypt_file(&raw, pw) {
+                Ok((c, m)) => (c, m, Some(pw.to_string())),
+                Err(CryptoError::WrongPassword) => {
+                    return Ok(UnarchiveFileResponse::WrongPassword {
+                        path: archive_path_str.to_string(),
+                    });
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        } else if let Some(mpw) = master_password {
+            match crypto::decrypt_file(&raw, mpw) {
+                Ok((c, m)) => (c, m, Some(mpw.to_string())),
+                Err(CryptoError::WrongPassword) => {
+                    return Ok(UnarchiveFileResponse::NeedPassword {
+                        path: archive_path_str.to_string(),
+                        master_failed: true,
+                    });
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        } else {
+            return Ok(UnarchiveFileResponse::NeedPassword {
+                path: archive_path_str.to_string(),
+                master_failed: false,
+            });
+        }
+    } else {
+        let c = String::from_utf8(raw)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        (c, FileMetadata::default(), None)
+    };
+
+    let target_str = match target_override
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            metadata
+                .original_path
+                .as_deref()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        }) {
+        Some(t) => t,
+        None => {
+            return Ok(UnarchiveFileResponse::NeedTargetPath {
+                path: archive_path_str.to_string(),
+            });
+        }
+    };
+
+    let target_path = Path::new(&target_str);
+    if target_path.exists() && !overwrite {
+        let existing_mtime = file_mtime_secs(target_path);
+        return Ok(UnarchiveFileResponse::Exists {
+            target_path: target_str,
+            existing_mtime,
+        });
+    }
+
+    if let Some(parent) = target_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Could not create target folder '{}': {e}", parent.display()))?;
+        }
+    }
+
+    metadata.archived = false;
+    metadata.archived_at = None;
+    metadata.original_path = None;
+
+    let bytes = if is_sifr {
+        let pw = used_password
+            .as_deref()
+            .ok_or_else(|| "Missing password for re-encryption.".to_string())?;
+        crypto::encrypt_file(&content, Some(&metadata), pw).map_err(|e| e.to_string())?
+    } else {
+        content.as_bytes().to_vec()
+    };
+
+    fs::write(target_path, &bytes)
+        .map_err(|e| format!("Could not write restored file '{}': {e}", target_path.display()))?;
+
+    let _ = fs::remove_file(archive_path);
+
+    Ok(UnarchiveFileResponse::Unarchived {
+        restored_path: target_str,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,6 +719,120 @@ mod tests {
         )
         .unwrap();
         assert!(r4.backup_error.is_some());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn archive_list_collision_and_unarchive_round_trip() {
+        let base = env::temp_dir().join("sifreli_tauri_archive_test");
+        let _ = fs::remove_dir_all(&base);
+        let work_dir = base.join("work");
+        let arch_dir = base.join("archive");
+        fs::create_dir_all(&work_dir).unwrap();
+
+        let src_path = work_dir.join("notes.sifr");
+        let src_str = src_path.to_str().unwrap();
+        let meta = FileMetadata {
+            author: "Michael Holm Andersen".into(),
+            description: "Project notes".into(),
+            tags: vec!["archive".into(), "test".into()],
+            ..Default::default()
+        };
+
+        save_file_blocking(src_str, "Initial text", true, Some("master-pw"), None, Some(&meta))
+            .unwrap();
+
+        // 1. Copy to archive (move_file = false) -> original stays on disk
+        match archive_file_blocking(
+            src_str,
+            "Initial text",
+            true,
+            Some("master-pw"),
+            &meta,
+            arch_dir.to_str().unwrap(),
+            false,
+            false,
+        )
+        .unwrap()
+        {
+            ArchiveFileResponse::Archived { archive_path, .. } => {
+                assert!(Path::new(&archive_path).is_file());
+                assert!(src_path.is_file(), "original must remain when move_file=false");
+            }
+            other => panic!("Expected Archived, got {other:?}"),
+        }
+
+        // 2. Second archive without overwrite -> returns Exists with existing_mtime
+        match archive_file_blocking(
+            src_str,
+            "Updated text",
+            true,
+            Some("master-pw"),
+            &meta,
+            arch_dir.to_str().unwrap(),
+            true,
+            false,
+        )
+        .unwrap()
+        {
+            ArchiveFileResponse::Exists { existing_mtime, .. } => {
+                assert!(existing_mtime > 0);
+            }
+            other => panic!("Expected Exists, got {other:?}"),
+        }
+
+        // 3. Overwrite with move_file = true -> original is removed
+        let arch_file_path = match archive_file_blocking(
+            src_str,
+            "Updated text",
+            true,
+            Some("master-pw"),
+            &meta,
+            arch_dir.to_str().unwrap(),
+            true,
+            true,
+        )
+        .unwrap()
+        {
+            ArchiveFileResponse::Archived { archive_path, .. } => archive_path,
+            other => panic!("Expected Archived on overwrite, got {other:?}"),
+        };
+        assert!(!src_path.exists(), "original must be removed when move_file=true");
+
+        // 4. List archived files -> includes author, archive date, size, original_path
+        let listed =
+            list_archived_files_blocking(arch_dir.to_str().unwrap(), Some("master-pw")).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].file_name, "notes.sifr");
+        assert_eq!(listed[0].author, "Michael Holm Andersen");
+        assert_eq!(listed[0].original_path.as_deref(), Some(src_str));
+        assert!(listed[0].size > 0);
+        assert!(listed[0].archived_at > 0);
+
+        // 5. Unarchive -> restores to original_path and clears archive metadata
+        match unarchive_file_blocking(&arch_file_path, None, Some("master-pw"), None, false)
+            .unwrap()
+        {
+            UnarchiveFileResponse::Unarchived { restored_path } => {
+                assert_eq!(restored_path, src_str);
+            }
+            other => panic!("Expected Unarchived, got {other:?}"),
+        }
+        assert!(src_path.is_file());
+        assert!(!Path::new(&arch_file_path).exists());
+
+        match open_file_blocking(src_str, None, Some("master-pw")) {
+            OpenFileResponse::Ok {
+                content, metadata, ..
+            } => {
+                assert_eq!(content, "Updated text");
+                assert_eq!(metadata.author, "Michael Holm Andersen");
+                assert!(!metadata.archived);
+                assert!(metadata.original_path.is_none());
+            }
+            other => panic!("Expected Ok after unarchive, got {other:?}"),
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -30,6 +30,8 @@ export interface AppSettings {
   backup_on_save: boolean;
   backup_folder: string;
   backup_filename_suffix: string;
+  archive_folder: string;
+  archive_move_file: boolean;
   reload_files_on_startup: boolean;
   last_open_files: string[];
   last_active_file: string | null;
@@ -60,7 +62,34 @@ export interface FileMetadata {
   author: string;
   description: string;
   tags: string[];
+  archived?: boolean;
+  archived_at?: number | null;
+  original_path?: string | null;
 }
+
+export type ArchiveFileResponse =
+  | { status: "archived"; archive_path: string; archived_at: number }
+  | { status: "exists"; archive_path: string; existing_mtime: number };
+
+export interface ArchivedFileEntry {
+  path: string;
+  file_name: string;
+  author: string;
+  archived_at: number;
+  mtime: number;
+  size: number;
+  original_path: string | null;
+  tags: string[];
+  is_encrypted: boolean;
+  locked: boolean;
+}
+
+export type UnarchiveFileResponse =
+  | { status: "unarchived"; restored_path: string }
+  | { status: "exists"; target_path: string; existing_mtime: number }
+  | { status: "need_password"; path: string; master_failed: boolean }
+  | { status: "wrong_password"; path: string }
+  | { status: "need_target_path"; path: string };
 
 export function emptyFileMetadata(defaultAuthor = ""): FileMetadata {
   return { author: defaultAuthor.trim(), description: "", tags: [] };

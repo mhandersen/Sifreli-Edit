@@ -51,6 +51,16 @@ pub struct FileMetadata {
     pub description: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_path: Option<String>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl FileMetadata {
@@ -58,6 +68,9 @@ impl FileMetadata {
         self.author.trim().is_empty()
             && self.description.trim().is_empty()
             && self.tags.iter().all(|t| t.trim().is_empty())
+            && !self.archived
+            && self.archived_at.is_none()
+            && self.original_path.is_none()
     }
 }
 
@@ -357,6 +370,9 @@ mod tests {
             author: "Michael Holm Andersen".into(),
             description: "Server credentials and recovery notes".into(),
             tags: vec!["work".into(), "servers".into(), "2026".into()],
+            archived: true,
+            archived_at: Some(1_735_000_000),
+            original_path: Some(r"C:\Work\creds.sifr".into()),
         };
         let raw = encrypt_file("Body text here", Some(&meta), "SecretPw!2026").expect("encrypt");
         let raw_str = String::from_utf8_lossy(&raw);

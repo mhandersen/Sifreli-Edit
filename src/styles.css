@@ -231,6 +231,31 @@ body,
   font-weight: 600;
 }
 
+.tab-btn.archived {
+  background: var(--bg);
+  color: var(--text-muted);
+  border-color: var(--border);
+  border-style: dashed;
+  font-style: italic;
+  opacity: 0.7;
+}
+
+.tab-btn.archived:hover:not(.active) {
+  background: var(--surface);
+  color: var(--text-muted);
+  opacity: 0.88;
+}
+
+.tab-btn.archived.active {
+  background: var(--gutter-bg);
+  color: var(--text-muted);
+  border-color: var(--border);
+  border-style: dashed;
+  font-style: italic;
+  font-weight: 500;
+  opacity: 0.92;
+}
+
 .tab-close {
   border: none;
   background: transparent;
@@ -869,7 +894,8 @@ input[type="number"]:focus {
   user-select: none;
 }
 
-.toolbar.hidden {
+.toolbar.hidden,
+.toolbar-btn.hidden {
   display: none;
 }
 

@@ -99,3 +99,61 @@ export function showMessageDialog(title: string, message: string): Promise<void>
     (modal.querySelector("#btnOk") as HTMLButtonElement).focus();
   });
 }
+
+export function showConfirmDialog(
+  title: string,
+  message: string,
+  confirmLabel = "OK",
+  cancelLabel = "Cancel"
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    const backdrop = document.createElement("div");
+    backdrop.className = "modal-backdrop";
+
+    const modal = document.createElement("div");
+    modal.className = "modal-box";
+    modal.style.width = "430px";
+    modal.innerHTML = `
+      <div class="modal-header">
+        <span class="modal-title"></span>
+        <button type="button" class="modal-close" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-prompt" style="white-space: pre-wrap;"></p>
+      </div>
+      <div class="modal-footer">
+        <div class="modal-footer-left"></div>
+        <div class="modal-footer-right">
+          <button type="button" id="btnConfirm" class="btn btn-primary"></button>
+          <button type="button" id="btnCancel" class="btn"></button>
+        </div>
+      </div>
+    `;
+    modal.querySelector(".modal-title")!.textContent = title;
+    modal.querySelector(".modal-prompt")!.textContent = message;
+    const confirmBtn = modal.querySelector<HTMLButtonElement>("#btnConfirm")!;
+    const cancelBtn = modal.querySelector<HTMLButtonElement>("#btnCancel")!;
+    confirmBtn.textContent = confirmLabel;
+    cancelBtn.textContent = cancelLabel;
+
+    backdrop.appendChild(modal);
+    document.body.appendChild(backdrop);
+
+    const done = (ok: boolean) => {
+      window.removeEventListener("keydown", onKey);
+      backdrop.remove();
+      resolve(ok);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        done(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    confirmBtn.addEventListener("click", () => done(true));
+    cancelBtn.addEventListener("click", () => done(false));
+    modal.querySelector(".modal-close")!.addEventListener("click", () => done(false));
+    cancelBtn.focus();
+  });
+}

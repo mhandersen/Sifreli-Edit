@@ -552,6 +552,19 @@ export function showSettingsDialog(
             </div>
           </div>
           <div class="settings-group">
+            <div class="settings-group-title">Archive</div>
+            <div class="form-row">
+              <label class="form-label" style="width:140px">Archive folder:</label>
+              <input type="text" class="text-input fl-arch-folder" placeholder="Folder where archived files are stored" style="flex:1" />
+              <button type="button" class="btn btn-sm fl-arch-browse">Browse...</button>
+            </div>
+            <label class="cb-label" style="margin-top:4px">
+              <input type="checkbox" class="fl-arch-move" />
+              Move archived file (remove original and close tab)
+            </label>
+            <div class="muted-line">When unchecked, a copy is placed in the Archive folder and the file stays open in the editor.</div>
+          </div>
+          <div class="settings-group">
             <div class="settings-group-title">Recent Files</div>
             <div class="form-row">
               <label class="form-label" style="width:180px">Number of recent files (1–100):</label>
@@ -636,6 +649,30 @@ export function showSettingsDialog(
             draft.backup_folder = picked;
             bkFolder.value = picked;
             syncBackupUi();
+          }
+        });
+
+        const archFolder = contentEl.querySelector(".fl-arch-folder") as HTMLInputElement;
+        const archBrowse = contentEl.querySelector(".fl-arch-browse") as HTMLButtonElement;
+        const archMove = contentEl.querySelector(".fl-arch-move") as HTMLInputElement;
+        archFolder.value = draft.archive_folder || "";
+        archMove.checked = draft.archive_move_file !== false;
+        archFolder.addEventListener("input", () => {
+          draft.archive_folder = archFolder.value;
+        });
+        archMove.addEventListener("change", () => {
+          draft.archive_move_file = archMove.checked;
+        });
+        archBrowse.addEventListener("click", async () => {
+          const picked = await openDialog({
+            directory: true,
+            multiple: false,
+            defaultPath: archFolder.value.trim() || undefined,
+            title: "Select Archive Folder",
+          });
+          if (typeof picked === "string" && picked) {
+            draft.archive_folder = picked;
+            archFolder.value = picked;
           }
         });
 

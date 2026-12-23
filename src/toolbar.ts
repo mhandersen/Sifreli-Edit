@@ -12,6 +12,9 @@ export interface ToolbarActions {
   onRedo: () => void;
   onFind: () => void;
   onReplace: () => void;
+  onArchiveFile: () => void;
+  onUnarchiveFile: () => void;
+  onSearchArchive: () => void;
   onGeneratePassword: () => void;
   onSettings: () => void;
   onLock: () => void;
@@ -40,6 +43,9 @@ const SVG = {
   redo: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 14 20 9 15 4"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/></svg>`,
   find: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>`,
   replace: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>`,
+  archive: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="12" y1="11" x2="12" y2="17"/><polyline points="9 14 12 17 15 14"/></svg>`,
+  unarchive: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="12" y1="17" x2="12" y2="11"/><polyline points="9 14 12 11 15 14"/></svg>`,
+  searchArchive: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8v3"/><path d="M3 8v11a2 2 0 0 0 2 2h6"/><rect x="1" y="3" width="22" height="5"/><circle cx="16.5" cy="16.5" r="3.5"/><line x1="21" y1="21" x2="19.1" y2="19.1"/></svg>`,
   key: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>`,
   settings: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
   lock: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`,
@@ -48,6 +54,8 @@ const SVG = {
 export class AppToolbar {
   private readonly el: HTMLElement;
   private lockBtn: HTMLButtonElement | null = null;
+  private archiveBtn: HTMLButtonElement | null = null;
+  private unarchiveBtn: HTMLButtonElement | null = null;
 
   constructor(container: HTMLElement, actions: ToolbarActions) {
     this.el = container;
@@ -68,6 +76,10 @@ export class AppToolbar {
       { sep: true },
       { id: "find", title: "Find... (Ctrl+F)", svg: SVG.find, colorGroup: 3, onClick: actions.onFind },
       { id: "replace", title: "Replace... (Ctrl+H)", svg: SVG.replace, colorGroup: 3, onClick: actions.onReplace },
+      { sep: true },
+      { id: "archive", title: "Archive File", svg: SVG.archive, colorGroup: 3, onClick: actions.onArchiveFile },
+      { id: "unarchive", title: "Unarchive File", svg: SVG.unarchive, colorGroup: 3, onClick: actions.onUnarchiveFile },
+      { id: "searchArchive", title: "Search Archive...", svg: SVG.searchArchive, colorGroup: 3, onClick: actions.onSearchArchive },
       { sep: true },
       { id: "genPassword", title: "Generate Password...", svg: SVG.key, colorGroup: 3, onClick: actions.onGeneratePassword },
       { id: "settings", title: "Settings... (Ctrl+,)", svg: SVG.settings, colorGroup: 3, onClick: actions.onSettings },
@@ -92,6 +104,11 @@ export class AppToolbar {
       btn.addEventListener("click", () => item.onClick?.());
       if (item.id === "lock") {
         this.lockBtn = btn;
+      } else if (item.id === "archive") {
+        this.archiveBtn = btn;
+      } else if (item.id === "unarchive") {
+        this.unarchiveBtn = btn;
+        btn.classList.add("hidden");
       }
       this.el.appendChild(btn);
     }
@@ -104,6 +121,15 @@ export class AppToolbar {
   public setLockEnabled(enabled: boolean): void {
     if (this.lockBtn) {
       this.lockBtn.disabled = !enabled;
+    }
+  }
+
+  public setArchiveState(canArchive: boolean, canUnarchive: boolean): void {
+    if (this.archiveBtn) {
+      this.archiveBtn.disabled = !canArchive;
+    }
+    if (this.unarchiveBtn) {
+      this.unarchiveBtn.classList.toggle("hidden", !canUnarchive);
     }
   }
 }

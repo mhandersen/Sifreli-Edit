@@ -195,6 +195,17 @@ export class FindInFilesPanel {
     this.queryInput.select();
   }
 
+  public showForFolder(folder: string, includeMetadata = true): void {
+    this.scopeSelect.value = "folder";
+    this.folderRow.style.display = "flex";
+    this.folderInput.value = folder;
+    this.metaCb.checked = includeMetadata;
+    this.root.classList.remove("hidden");
+    constrainFloatingToViewport(this.root);
+    this.queryInput.focus();
+    this.queryInput.select();
+  }
+
   public hide(): void {
     this.root.classList.add("hidden");
   }

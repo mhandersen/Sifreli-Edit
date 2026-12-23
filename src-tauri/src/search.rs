@@ -271,6 +271,7 @@ mod tests {
             author: "Alice".into(),
             description: "Production vault".into(),
             tags: vec!["finance".into(), "quarterly".into()],
+            ..Default::default()
         };
         save_file_blocking(
             sifr_master.to_str().unwrap(),
