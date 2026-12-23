@@ -110,6 +110,9 @@ pub fn search_folder_blocking(
     include_metadata: bool,
     master_password: Option<&str>,
 ) -> Result<FolderSearchResult, String> {
+    if !crate::file_ops::is_safe_local_dir(folder) {
+        return Err("Search folder must be a valid local directory (UNC/remote paths are blocked).".to_string());
+    }
     let root = Path::new(folder);
     if !root.is_dir() {
         return Err(format!("Folder does not exist: {folder}"));

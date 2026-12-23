@@ -1,6 +1,6 @@
 //! Async file I/O, encrypted open/save, and CLI file helpers.
 
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,7 +16,7 @@ const MAX_SCAN_FILE_BYTES: u64 = 25 * 1024 * 1024; // 25 MiB
 
 /// Rejects UNC paths (preventing outbound SMB/NTLM leaks), device paths,
 /// relative/traversal paths (`..`), and overwriting Sifreli's own `settings.json`.
-fn is_safe_restore_path(path_str: &str) -> bool {
+pub fn is_safe_restore_path(path_str: &str) -> bool {
     let trimmed = path_str.trim();
     if trimmed.is_empty() {
         return false;
@@ -38,6 +38,27 @@ fn is_safe_restore_path(path_str: &str) -> bool {
         .eq_ignore_ascii_case(&settings_p.to_string_lossy())
     {
         return false;
+    }
+    true
+}
+
+/// Validates a local folder path for Backup / Archive / Working Folder (blocks UNC/SMB & `..`).
+pub fn is_safe_local_dir(dir_str: &str) -> bool {
+    let trimmed = dir_str.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return false;
+    }
+    let p = Path::new(trimmed);
+    if !p.is_absolute() {
+        return false;
+    }
+    for comp in p.components() {
+        if matches!(comp, Component::ParentDir) {
+            return false;
+        }
     }
     true
 }
@@ -127,9 +148,19 @@ pub enum OpenFileResponse {
     Error { path: String, message: String },
 }
 
-/// Atomically writes `bytes` to `path` by writing & syncing a unique sibling
-/// temporary file first and renaming it over the target.
+/// Atomically writes `bytes` to `path` by creating a unique sibling temp file
+/// with `create_new(true)` (`O_EXCL`), syncing it, and renaming it over `path`.
+/// Refuses to overwrite if `path` itself is a symbolic link.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to overwrite symbolic link '{}'.",
+                path.display()
+            ));
+        }
+    }
+
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -145,7 +176,10 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp_path = parent.join(format!(".{fname}.{suffix}.tmp"));
 
     let write_res = (|| -> std::io::Result<()> {
-        let mut f = File::create(&tmp_path)?;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         Ok(())
@@ -300,6 +334,9 @@ fn write_backup_file(
     folder: &str,
     suffix: &str,
 ) -> Result<(), String> {
+    if !is_safe_local_dir(folder) {
+        return Err("Backup folder must be a valid local directory (UNC/remote paths are blocked).".to_string());
+    }
     let dest_dir = Path::new(folder);
     fs::create_dir_all(dest_dir)
         .map_err(|e| format!("Could not access backup folder '{folder}': {e}"))?;
@@ -334,7 +371,9 @@ pub fn save_file_blocking(
 ) -> Result<SaveFileResponse, String> {
     let path = Path::new(path_str);
     let bytes: Vec<u8> = if encrypted {
-        let pw = password.ok_or_else(|| "Missing encryption password.".to_string())?;
+        let pw = password
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| "Missing or empty encryption password.".to_string())?;
         let kdf = crypto::kdf_params_for_preset(kdf_preset);
         crypto::encrypt_file_with_params(content, metadata, pw, kdf)
             .map_err(|e| e.to_string())?
@@ -378,6 +417,9 @@ pub fn archive_file_blocking(
     if folder_trimmed.is_empty() {
         return Err("Archive folder is not configured in Settings → Files.".to_string());
     }
+    if !is_safe_local_dir(folder_trimmed) {
+        return Err("Archive folder must be a valid local directory (UNC/remote paths are blocked).".to_string());
+    }
 
     let source_path = Path::new(source_path_str);
     let file_name = source_path
@@ -416,7 +458,9 @@ pub fn archive_file_blocking(
     archived_meta.original_path = Some(source_path_str.to_string());
 
     let bytes: Vec<u8> = if encrypted {
-        let pw = password.ok_or_else(|| "Missing encryption password.".to_string())?;
+        let pw = password
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| "Missing or empty encryption password.".to_string())?;
         let kdf = crypto::kdf_params_for_preset(kdf_preset);
         crypto::encrypt_file_with_params(content, Some(&archived_meta), pw, kdf)
             .map_err(|e| e.to_string())?
@@ -445,6 +489,9 @@ pub fn list_archived_files_blocking(
     let folder_trimmed = archive_folder.trim();
     if folder_trimmed.is_empty() {
         return Ok(Vec::new());
+    }
+    if !is_safe_local_dir(folder_trimmed) {
+        return Err("Archive folder must be a valid local directory (UNC/remote paths are blocked).".to_string());
     }
     let dir = Path::new(folder_trimmed);
     if !dir.is_dir() {

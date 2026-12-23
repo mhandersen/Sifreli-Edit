@@ -27,9 +27,26 @@ pub const SALT_SIZE: usize = 16;
 pub const NONCE_SIZE: usize = 12;
 pub const KEY_SIZE: usize = 32;
 
-const AAD_BODY_NO_META: &[u8] = b"sifreli:v2:body:meta=0";
-const AAD_BODY_WITH_META: &[u8] = b"sifreli:v2:body:meta=1";
-const AAD_META: &[u8] = b"sifreli:v2:meta";
+const AAD_PREFIX: &str = "sifreli";
+
+fn build_body_aad(kdf: &str, cipher: &str, params: KdfParams, has_meta: bool) -> Vec<u8> {
+    format!(
+        "{AAD_PREFIX}:v{FORMAT_VERSION}:body:{kdf}:{cipher}:{}:{}:{}:meta={}",
+        params.iterations,
+        params.lanes,
+        params.memory_cost,
+        if has_meta { 1 } else { 0 }
+    )
+    .into_bytes()
+}
+
+fn build_meta_aad(kdf: &str, cipher: &str, params: KdfParams) -> Vec<u8> {
+    format!(
+        "{AAD_PREFIX}:v{FORMAT_VERSION}:meta:{kdf}:{cipher}:{}:{}:{}",
+        params.iterations, params.lanes, params.memory_cost
+    )
+    .into_bytes()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KdfParams {
@@ -217,11 +234,8 @@ pub fn encrypt_file_with_params(
     let key = derive_key(password, &salt, kdf.iterations, kdf.lanes, kdf.memory_cost)?;
 
     let has_meta = matches!(metadata, Some(m) if !m.is_empty());
-    let body_aad = if has_meta {
-        AAD_BODY_WITH_META
-    } else {
-        AAD_BODY_NO_META
-    };
+    let body_aad = build_body_aad(KDF_NAME, CIPHER_NAME, kdf, has_meta);
+    let meta_aad = build_meta_aad(KDF_NAME, CIPHER_NAME, kdf);
 
     let cipher = Aes256Gcm::new_from_slice(&*key)
         .map_err(|e| CryptoError::Internal(format!("AES key init failed: {e}")))?;
@@ -231,7 +245,7 @@ pub fn encrypt_file_with_params(
             nonce,
             Payload {
                 msg: plaintext.as_bytes(),
-                aad: body_aad,
+                aad: &body_aad,
             },
         )
         .map_err(|e| CryptoError::Internal(format!("AES-GCM encrypt failed: {e}")))?;
@@ -245,16 +259,16 @@ pub fn encrypt_file_with_params(
                     break;
                 }
             }
-            let meta_json = serde_json::to_vec(meta).map_err(|e| {
+            let meta_json = Zeroizing::new(serde_json::to_vec(meta).map_err(|e| {
                 CryptoError::Internal(format!("Metadata JSON serialize failed: {e}"))
-            })?;
+            })?);
             let m_nonce = Nonce::from_slice(&m_nonce_bytes);
             let m_ct = cipher
                 .encrypt(
                     m_nonce,
                     Payload {
                         msg: meta_json.as_ref(),
-                        aad: AAD_META,
+                        aad: &meta_aad,
                     },
                 )
                 .map_err(|e| {
@@ -362,6 +376,11 @@ pub fn decrypt_file(
             "Unsupported key derivation function.".into(),
         ));
     }
+    if env.cipher != CIPHER_NAME {
+        return Err(CryptoError::CorruptedFile(
+            "Unsupported encryption cipher.".into(),
+        ));
+    }
     if env.memory_cost > MAX_ARGON2_MEMORY_COST
         || env.iterations > MAX_ARGON2_ITERATIONS
         || env.lanes > MAX_ARGON2_LANES
@@ -398,28 +417,32 @@ pub fn decrypt_file(
     }
 
     let has_meta = env.meta_nonce.is_some() && env.meta_ciphertext.is_some();
-    let body_aad = if has_meta {
-        AAD_BODY_WITH_META
-    } else {
-        AAD_BODY_NO_META
+    let kdf_params = KdfParams {
+        memory_cost: env.memory_cost,
+        iterations: env.iterations,
+        lanes: env.lanes,
     };
+    let body_aad = build_body_aad(&env.kdf, &env.cipher, kdf_params, has_meta);
+    let meta_aad = build_meta_aad(&env.kdf, &env.cipher, kdf_params);
 
     let key = derive_key(password, &salt, env.iterations, env.lanes, env.memory_cost)?;
     let cipher = Aes256Gcm::new_from_slice(&*key)
         .map_err(|e| CryptoError::Internal(format!("AES key init failed: {e}")))?;
     let nonce = Nonce::from_slice(&nonce_bytes);
 
-    let plaintext_bytes = cipher
-        .decrypt(
-            nonce,
-            Payload {
-                msg: ciphertext.as_ref(),
-                aad: body_aad,
-            },
-        )
-        .map_err(|_| CryptoError::WrongPassword)?;
+    let plaintext_bytes = Zeroizing::new(
+        cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: ciphertext.as_ref(),
+                    aad: &body_aad,
+                },
+            )
+            .map_err(|_| CryptoError::WrongPassword)?,
+    );
 
-    let text = String::from_utf8(plaintext_bytes)
+    let text = String::from_utf8(plaintext_bytes.to_vec())
         .map_err(|_| CryptoError::CorruptedFile("Decrypted content is not valid UTF-8.".into()))?;
 
     let metadata = match (env.meta_nonce.as_deref(), env.meta_ciphertext.as_deref()) {
@@ -434,15 +457,17 @@ pub fn decrypt_file(
                 return Err(CryptoError::CorruptedFile("Invalid metadata nonce size.".into()));
             }
             let m_nonce = Nonce::from_slice(&mn_bytes);
-            let m_plain = cipher
-                .decrypt(
-                    m_nonce,
-                    Payload {
-                        msg: mc_bytes.as_ref(),
-                        aad: AAD_META,
-                    },
-                )
-                .map_err(|_| CryptoError::WrongPassword)?;
+            let m_plain = Zeroizing::new(
+                cipher
+                    .decrypt(
+                        m_nonce,
+                        Payload {
+                            msg: mc_bytes.as_ref(),
+                            aad: &meta_aad,
+                        },
+                    )
+                    .map_err(|_| CryptoError::WrongPassword)?,
+            );
             serde_json::from_slice::<FileMetadata>(&m_plain)
                 .map_err(|_| CryptoError::CorruptedFile("Invalid encrypted metadata JSON.".into()))?
         }

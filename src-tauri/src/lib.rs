@@ -97,10 +97,32 @@ fn cmd_load_settings(state: State<'_, AppState>) -> Result<AppSettings, String> 
 
 #[tauri::command]
 fn cmd_save_settings(
-    new_settings: AppSettings,
+    mut new_settings: AppSettings,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     ensure_unlocked(&state)?;
+    // Rust backend is the sole authority for master_password_verifier;
+    // only cmd_set_master_password may create or rotate it.
+    let on_disk = settings::load_settings();
+    new_settings.master_password_verifier = on_disk.master_password_verifier.clone();
+
+    // Prevent disabling Master Password unless it has been unlocked in this session
+    if on_disk.master_password_enabled
+        && on_disk.master_password_verifier.is_some()
+        && !new_settings.master_password_enabled
+    {
+        let is_master_unlocked = state
+            .master_password
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        if !is_master_unlocked {
+            return Err(
+                "Unlock or verify your Master Password before disabling it.".to_string(),
+            );
+        }
+    }
+
     settings::save_settings(&new_settings)
 }
 
@@ -125,6 +147,12 @@ fn cmd_export_settings(
 #[tauri::command]
 fn cmd_import_settings(path: String, state: State<'_, AppState>) -> Result<AppSettings, String> {
     ensure_unlocked(&state)?;
+    const MAX_SETTINGS_IMPORT_BYTES: u64 = 1024 * 1024; // 1 MiB
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > MAX_SETTINGS_IMPORT_BYTES {
+            return Err("Settings file is too large (max 1 MiB).".to_string());
+        }
+    }
     let raw = std::fs::read_to_string(&path)
         .map_err(|e| format!("Failed to read settings file: {e}"))?;
     let val: serde_json::Value =
@@ -134,10 +162,27 @@ fn cmd_import_settings(path: String, state: State<'_, AppState>) -> Result<AppSe
     }
     let mut imported = serde_json::from_value::<AppSettings>(val)
         .map_err(|e| format!("Invalid settings format: {e}"))?;
-    // Strip any verifier/master fields from imported files so local security config is preserved
+    // Strip security/unknown fields and reject remote/UNC folder paths (prevents SMB exfiltration)
     imported.master_password_verifier = None;
     imported.master_password_enabled = false;
     imported.auto_encrypt_with_master = false;
+    imported.extra.clear();
+    if !imported.backup_folder.trim().is_empty()
+        && !file_ops::is_safe_local_dir(&imported.backup_folder)
+    {
+        imported.backup_folder.clear();
+        imported.backup_on_save = false;
+    }
+    if !imported.archive_folder.trim().is_empty()
+        && !file_ops::is_safe_local_dir(&imported.archive_folder)
+    {
+        imported.archive_folder.clear();
+    }
+    if !imported.working_folder.trim().is_empty()
+        && !file_ops::is_safe_local_dir(&imported.working_folder)
+    {
+        imported.working_folder.clear();
+    }
     Ok(imported)
 }
 
@@ -173,10 +218,47 @@ fn cmd_get_master_unlocked(state: State<'_, AppState>) -> bool {
 
 #[tauri::command]
 async fn cmd_set_master_password(
+    current_password: Option<String>,
     password: String,
     state: State<'_, AppState>,
 ) -> Result<MasterVerifier, String> {
     ensure_unlocked(&state)?;
+    if password.is_empty() {
+        return Err("Master Password cannot be empty.".to_string());
+    }
+
+    // If a Master Password is already configured, verify the current password first
+    let mut existing_settings = settings::load_settings();
+    if let Some(existing_verifier) = existing_settings.master_password_verifier.clone() {
+        let cur_pw = current_password
+            .map(Zeroizing::new)
+            .ok_or_else(|| "Current Master Password is required.".to_string())?;
+        let cur_clone = cur_pw.clone();
+        let valid = tauri::async_runtime::spawn_blocking(move || {
+            crypto::verify_master_password(&cur_clone, &existing_verifier)
+        })
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?;
+
+        if !valid {
+            let fails = {
+                let mut f = state
+                    .failed_unlocks
+                    .lock()
+                    .map_err(|_| "State lock poisoned".to_string())?;
+                *f = f.saturating_add(1);
+                *f
+            };
+            let delay_ms = (u64::from(fails) * 500).min(5_000);
+            tauri::async_runtime::spawn_blocking(move || {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            })
+            .await
+            .map_err(|e| format!("Task join error: {e}"))?;
+            return Err("Incorrect current Master Password.".to_string());
+        }
+    }
+
     let pw = Zeroizing::new(password);
     let pw_clone = pw.clone();
     let verifier = tauri::async_runtime::spawn_blocking(move || {
@@ -185,11 +267,17 @@ async fn cmd_set_master_password(
     .await
     .map_err(|e| format!("Task join error: {e}"))??;
 
+    existing_settings.master_password_verifier = Some(verifier.clone());
+    settings::save_settings(&existing_settings)?;
+
     let mut guard = state
         .master_password
         .lock()
         .map_err(|_| "State lock poisoned".to_string())?;
     *guard = Some(pw);
+    if let Ok(mut f) = state.failed_unlocks.lock() {
+        *f = 0;
+    }
     Ok(verifier)
 }
 

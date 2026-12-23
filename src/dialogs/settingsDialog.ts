@@ -753,6 +753,33 @@ export function showSettingsDialog(
         };
 
         enCb.addEventListener("change", async () => {
+          if (!enCb.checked && draft.master_password_verifier && !masterUnlocked) {
+            const verifyDlg = await showPasswordDialog({
+              title: "Verify Master Password",
+              prompt: "Enter your current Master Password to disable it:",
+              confirm: false,
+              allowUseMaster: false,
+            });
+            if (!verifyDlg.accepted || !verifyDlg.password) {
+              enCb.checked = true;
+              syncMasterUi();
+              return;
+            }
+            const ok = await invoke<boolean>("cmd_unlock_master", {
+              password: verifyDlg.password,
+            });
+            if (!ok) {
+              await showMessageDialog(
+                "Master Password",
+                "Incorrect Master Password."
+              );
+              enCb.checked = true;
+              syncMasterUi();
+              return;
+            }
+            masterUnlocked = true;
+          }
+
           draft.master_password_enabled = enCb.checked;
           if (enCb.checked && !draft.master_password_verifier) {
             const dlgRes = await showPasswordDialog({
@@ -762,12 +789,17 @@ export function showSettingsDialog(
               allowUseMaster: false,
             });
             if (dlgRes.accepted && dlgRes.password) {
-              const verifier = await invoke<MasterVerifier>(
-                "cmd_set_master_password",
-                { password: dlgRes.password }
-              );
-              draft.master_password_verifier = verifier;
-              masterUnlocked = true;
+              try {
+                const verifier = await invoke<MasterVerifier>(
+                  "cmd_set_master_password",
+                  { currentPassword: null, password: dlgRes.password }
+                );
+                draft.master_password_verifier = verifier;
+                masterUnlocked = true;
+              } catch (err) {
+                await showMessageDialog("Set Master Password", String(err));
+                draft.master_password_enabled = false;
+              }
             } else {
               draft.master_password_enabled = false;
             }
@@ -776,6 +808,18 @@ export function showSettingsDialog(
         });
 
         setPwBtn.addEventListener("click", async () => {
+          let currentPassword: string | null = null;
+          if (draft.master_password_verifier) {
+            const curDlg = await showPasswordDialog({
+              title: "Current Master Password",
+              prompt: "Enter your current Master Password:",
+              confirm: false,
+              allowUseMaster: false,
+            });
+            if (!curDlg.accepted || !curDlg.password) return;
+            currentPassword = curDlg.password;
+          }
+
           const dlgRes = await showPasswordDialog({
             title: "Set Master Password",
             prompt: "Enter and confirm your new Master Password:",
@@ -783,13 +827,17 @@ export function showSettingsDialog(
             allowUseMaster: false,
           });
           if (dlgRes.accepted && dlgRes.password) {
-            const verifier = await invoke<MasterVerifier>(
-              "cmd_set_master_password",
-              { password: dlgRes.password }
-            );
-            draft.master_password_verifier = verifier;
-            masterUnlocked = true;
-            syncMasterUi();
+            try {
+              const verifier = await invoke<MasterVerifier>(
+                "cmd_set_master_password",
+                { currentPassword, password: dlgRes.password }
+              );
+              draft.master_password_verifier = verifier;
+              masterUnlocked = true;
+              syncMasterUi();
+            } catch (err) {
+              await showMessageDialog("Change Master Password", String(err));
+            }
           }
         });
 

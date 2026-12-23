@@ -835,6 +835,7 @@ class SifreliApp {
 
     tab.filePath = resp.path;
     tab.isEncrypted = resp.is_encrypted;
+    tab.usedMasterPassword = resp.used_master;
     tab.isModified = false;
     tab.mtime = resp.mtime;
     tab.metadata = resp.metadata ?? emptyFileMetadata();
@@ -923,9 +924,25 @@ class SifreliApp {
       if (!forceSaveAs && this.autoMasterActive()) {
         if (!isFirstSave && !convertingUnenc && hasSession) {
           useSessionPassword = true;
-        } else {
+        } else if (isFirstSave || convertingUnenc || tab.usedMasterPassword) {
           useMaster = true;
           usedAutoMaster = true;
+        } else {
+          // Existing custom-password file whose session password was cleared on lock:
+          // prompt instead of silently re-encrypting with Master Password.
+          const dlg = await showPasswordDialog({
+            title: "Enter Encryption Password",
+            prompt: `Session password was cleared on lock. Enter the password to save '${basename(targetPath)}':`,
+            confirm: true,
+            allowUseMaster: this.masterUnlocked,
+          });
+          if (!dlg.accepted) return false;
+          if (dlg.useMaster) {
+            useMaster = true;
+            usedAutoMaster = true;
+          } else {
+            explicitPassword = dlg.password;
+          }
         }
       } else if (!forceSaveAs && !isFirstSave && !convertingUnenc && hasSession) {
         useSessionPassword = true;
@@ -974,6 +991,13 @@ class SifreliApp {
       });
       tab.filePath = targetPath;
       tab.isEncrypted = saveEncrypted;
+      if (!saveEncrypted) {
+        tab.usedMasterPassword = false;
+      } else if (useMaster) {
+        tab.usedMasterPassword = true;
+      } else if (explicitPassword !== null) {
+        tab.usedMasterPassword = false;
+      }
       tab.isModified = false;
       tab.mtime = saveRes.mtime;
       tab.metadata = saveMeta;
@@ -1730,6 +1754,14 @@ class SifreliApp {
       prev.tags.length !== updated.tags.length ||
       prev.tags.some((t, i) => t !== updated.tags[i]);
     if (changed) {
+      if (this.isArchivedTab(tab)) {
+        this.toast.show(
+          "Archived files are read-only. Unarchive the file to edit File Info.",
+          "info",
+          3800
+        );
+        return;
+      }
       tab.metadata = updated;
       tab.isModified = true;
       this.renderTabs();
@@ -1832,6 +1864,7 @@ class SifreliApp {
     let total = 0;
     let filesChanged = 0;
     for (const tab of this.tabs) {
+      if (this.isArchivedTab(tab)) continue;
       if (tab.id === this.activeTabId) {
         const count = this.editor.replaceAllInCurrent(
           this.lastSearchQuery,
@@ -2675,6 +2708,7 @@ class SifreliApp {
 
   private setupDragDrop(): void {
     void getCurrentWindow().onDragDropEvent((event) => {
+      if (this.lockScreen?.isLocked()) return;
       if (event.payload.type === "drop") {
         for (const p of event.payload.paths) {
           void this.openFilePath(p);

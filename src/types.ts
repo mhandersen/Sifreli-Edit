@@ -121,6 +121,7 @@ export interface TabDoc {
   untitledNumber: number;
   filePath: string | null;
   isEncrypted: boolean;
+  usedMasterPassword?: boolean;
   isModified: boolean;
   mtime: number;
   fontZoom: number;
