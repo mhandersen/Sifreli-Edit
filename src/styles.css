@@ -18,9 +18,9 @@
   --toast-info-bg: #2b313c;
   --toast-info-fg: #f1f5f9;
   --toast-info-border: #475569;
-  --toast-warn-bg: #3b2a14;
-  --toast-warn-fg: #fde68a;
-  --toast-warn-border: #d97706;
+  --toast-warn-bg: #1e293b;
+  --toast-warn-fg: #bae6fd;
+  --toast-warn-border: #38bdf8;
   --toast-ok-bg: #113328;
   --toast-ok-fg: #a7f3d0;
   --toast-ok-border: #10b981;
@@ -1182,4 +1182,157 @@ input[type="number"]:focus {
   margin: 0 0 6px;
   font-size: 9pt;
   color: #9aa3b2;
+}
+
+/* Archive Confirm Dialog */
+.archive-confirm-body {
+  padding: 20px 20px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.archive-confirm-hero {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.archive-confirm-icon {
+  flex: none;
+  width: 44px;
+  height: 44px;
+  border-radius: 10px;
+  background: rgba(59, 130, 246, 0.14);
+  border: 1px solid rgba(59, 130, 246, 0.35);
+  color: var(--accent);
+  display: grid;
+  place-items: center;
+}
+
+.archive-confirm-heading {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.archive-confirm-lead {
+  font-size: 12.5pt;
+  font-weight: 700;
+  color: var(--text);
+  line-height: 1.25;
+}
+
+.archive-confirm-sub {
+  font-size: 9pt;
+  color: var(--text-muted);
+}
+
+.archive-confirm-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 13px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.archive-confirm-file-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.archive-confirm-lock {
+  flex: none;
+  font-size: 11.5pt;
+  line-height: 1;
+}
+
+.archive-confirm-file {
+  font-size: 10pt;
+  font-weight: 600;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.archive-confirm-divider {
+  height: 1px;
+  background: var(--border);
+  opacity: 0.7;
+}
+
+.archive-confirm-dest-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.archive-confirm-dest-label {
+  flex: none;
+  font-size: 8.8pt;
+  color: var(--text-muted);
+}
+
+.archive-confirm-folder-icon {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.archive-confirm-path {
+  font-family: Consolas, "Lucida Console", monospace;
+  font-size: 8.8pt;
+  color: var(--text);
+  word-break: break-all;
+  line-height: 1.35;
+}
+
+.archive-confirm-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 2px 0;
+  font-size: 8.9pt;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+.archive-confirm-notice-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+}
+
+.archive-confirm-notice-icon.is-warn {
+  color: #ef4444;
+}
+
+.archive-confirm-notice-icon.is-info {
+  color: var(--accent);
+}
+
+.archive-confirm-footer {
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  padding: 12px 20px;
+}
+
+.archive-confirm-dont-ask {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 8.8pt;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.archive-confirm-dont-ask input[type="checkbox"] {
+  accent-color: var(--accent);
+  cursor: pointer;
 }

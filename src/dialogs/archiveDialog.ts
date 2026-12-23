@@ -24,6 +24,143 @@ function formatSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+export interface ArchiveConfirmOptions {
+  fileName: string;
+  archiveFolder: string;
+  moveFile: boolean;
+  isEncrypted: boolean;
+}
+
+export interface ArchiveConfirmResult {
+  confirmed: boolean;
+  dontAskAgain: boolean;
+}
+
+export function showArchiveConfirmDialog(
+  opts: ArchiveConfirmOptions
+): Promise<ArchiveConfirmResult> {
+  return new Promise((resolve) => {
+    const backdrop = document.createElement("div");
+    backdrop.className = "modal-backdrop";
+
+    const modal = document.createElement("div");
+    modal.className = "modal-box archive-confirm-modal";
+    modal.style.width = "500px";
+
+    modal.innerHTML = `
+      <div class="modal-header">
+        <span class="modal-title">Archive File</span>
+        <button type="button" class="modal-close" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body archive-confirm-body">
+        <div class="archive-confirm-hero">
+          <div class="archive-confirm-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="4" width="18" height="4" rx="1"/>
+              <path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8"/>
+              <path d="M10 12h4"/>
+            </svg>
+          </div>
+          <div class="archive-confirm-heading">
+            <div class="archive-confirm-lead"></div>
+            <div class="archive-confirm-sub"></div>
+          </div>
+        </div>
+
+        <div class="archive-confirm-card">
+          <div class="archive-confirm-file-row">
+            <span class="archive-confirm-lock" aria-hidden="true"></span>
+            <span class="archive-confirm-file"></span>
+          </div>
+          <div class="archive-confirm-divider"></div>
+          <div class="archive-confirm-dest-row">
+            <span class="archive-confirm-dest-label">Destination:</span>
+            <svg class="archive-confirm-folder-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+            </svg>
+            <span class="archive-confirm-path"></span>
+          </div>
+        </div>
+
+        <div class="archive-confirm-notice">
+          <span class="archive-confirm-notice-icon" aria-hidden="true"></span>
+          <span class="archive-confirm-notice-text"></span>
+        </div>
+      </div>
+      <div class="modal-footer archive-confirm-footer">
+        <div class="modal-footer-left">
+          <label class="archive-confirm-dont-ask">
+            <input type="checkbox" class="archive-confirm-dont-ask-cb" />
+            <span>Don't ask me again</span>
+          </label>
+        </div>
+        <div class="modal-footer-right">
+          <button type="button" class="btn archive-confirm-cancel">Cancel</button>
+          <button type="button" class="btn btn-primary archive-confirm-ok"></button>
+        </div>
+      </div>
+    `;
+
+    const leadEl = modal.querySelector<HTMLDivElement>(".archive-confirm-lead")!;
+    const subEl = modal.querySelector<HTMLDivElement>(".archive-confirm-sub")!;
+    const lockEl = modal.querySelector<HTMLSpanElement>(".archive-confirm-lock")!;
+    const fileEl = modal.querySelector<HTMLSpanElement>(".archive-confirm-file")!;
+    const pathEl = modal.querySelector<HTMLSpanElement>(".archive-confirm-path")!;
+    const noticeIconEl = modal.querySelector<HTMLSpanElement>(".archive-confirm-notice-icon")!;
+    const noticeTextEl = modal.querySelector<HTMLSpanElement>(".archive-confirm-notice-text")!;
+    const dontAskWrap = modal.querySelector<HTMLLabelElement>(".archive-confirm-dont-ask")!;
+    const dontAskCb = modal.querySelector<HTMLInputElement>(".archive-confirm-dont-ask-cb")!;
+    const okBtn = modal.querySelector<HTMLButtonElement>(".archive-confirm-ok")!;
+    const cancelBtn = modal.querySelector<HTMLButtonElement>(".archive-confirm-cancel")!;
+
+    if (opts.moveFile) {
+      leadEl.textContent = "Move file to archive?";
+      subEl.textContent = "The file will be moved into your Archive folder.";
+      noticeIconEl.classList.add("is-warn");
+      noticeIconEl.innerHTML = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>`;
+      noticeTextEl.textContent =
+        "The original file will be removed from its current location and closed in the editor.";
+      okBtn.textContent = "Move to Archive";
+    } else {
+      leadEl.textContent = "Copy file to archive?";
+      subEl.textContent = "A copy will be saved into your Archive folder.";
+      noticeIconEl.classList.add("is-info");
+      noticeIconEl.innerHTML = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>`;
+      noticeTextEl.textContent =
+        "The original file stays untouched and remains open in the editor.";
+      okBtn.textContent = "Copy to Archive";
+      dontAskWrap.style.display = "none";
+    }
+
+    lockEl.textContent = opts.isEncrypted ? "🔒" : "📄";
+    fileEl.textContent = opts.fileName;
+    pathEl.textContent = opts.archiveFolder;
+    pathEl.title = opts.archiveFolder;
+
+    backdrop.appendChild(modal);
+    document.body.appendChild(backdrop);
+
+    const done = (confirmed: boolean) => {
+      window.removeEventListener("keydown", onKey);
+      const dontAskAgain = confirmed && opts.moveFile && dontAskCb.checked;
+      backdrop.remove();
+      resolve({ confirmed, dontAskAgain });
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        done(false);
+      }
+    };
+
+    window.addEventListener("keydown", onKey);
+    okBtn.addEventListener("click", () => done(true));
+    cancelBtn.addEventListener("click", () => done(false));
+    modal.querySelector(".modal-close")!.addEventListener("click", () => done(false));
+    cancelBtn.focus();
+  });
+}
+
 export function showArchiveDialog(
   callbacks: ArchiveDialogCallbacks
 ): Promise<void> {

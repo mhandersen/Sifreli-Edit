@@ -33,6 +33,7 @@ export interface AppSettings {
   backup_filename_suffix: string;
   archive_folder: string;
   archive_move_file: boolean;
+  archive_confirm_move: boolean;
   reload_files_on_startup: boolean;
   last_open_files: string[];
   last_active_file: string | null;

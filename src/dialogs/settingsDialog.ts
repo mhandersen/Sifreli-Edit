@@ -595,6 +595,10 @@ export function showSettingsDialog(
               Move archived file (remove original and close tab)
             </label>
             <div class="muted-line">When unchecked, a copy is placed in the Archive folder and the file stays open in the editor.</div>
+            <label class="cb-label" style="margin-top:6px">
+              <input type="checkbox" class="fl-arch-confirm" />
+              Ask for confirmation when moving archive file
+            </label>
           </div>
           <div class="settings-group">
             <div class="settings-group-title">Recent Files</div>
@@ -687,13 +691,18 @@ export function showSettingsDialog(
         const archFolder = contentEl.querySelector(".fl-arch-folder") as HTMLInputElement;
         const archBrowse = contentEl.querySelector(".fl-arch-browse") as HTMLButtonElement;
         const archMove = contentEl.querySelector(".fl-arch-move") as HTMLInputElement;
+        const archConfirm = contentEl.querySelector(".fl-arch-confirm") as HTMLInputElement;
         archFolder.value = draft.archive_folder || "";
         archMove.checked = draft.archive_move_file !== false;
+        archConfirm.checked = draft.archive_confirm_move !== false;
         archFolder.addEventListener("input", () => {
           draft.archive_folder = archFolder.value;
         });
         archMove.addEventListener("change", () => {
           draft.archive_move_file = archMove.checked;
+        });
+        archConfirm.addEventListener("change", () => {
+          draft.archive_confirm_move = archConfirm.checked;
         });
         archBrowse.addEventListener("click", async () => {
           const picked = await openDialog({

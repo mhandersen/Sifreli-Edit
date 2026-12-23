@@ -3,7 +3,11 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { showAboutDialog } from "./dialogs/aboutDialog";
-import { formatTimestamp, showArchiveDialog } from "./dialogs/archiveDialog";
+import {
+  formatTimestamp,
+  showArchiveConfirmDialog,
+  showArchiveDialog,
+} from "./dialogs/archiveDialog";
 import {
   showConfirmDialog,
   showMessageDialog,
@@ -72,6 +76,7 @@ class SifreliApp {
   private untitledCounter = 0;
   private masterUnlocked = false;
   private isClosingConfirmed = false;
+  private isRestoringSession = true;
   private suppressingDirty = false;
   private openMenuId: string | null = null;
   private activeContextMenu: HTMLDivElement | null = null;
@@ -236,13 +241,17 @@ class SifreliApp {
     this.setupDragDrop();
     this.setupWindowClose();
 
-    this.newTab();
-    await this.promptMasterOnStartup();
-    await this.reloadFilesOnStartup();
+    try {
+      this.newTab();
+      await this.promptMasterOnStartup();
+      await this.reloadFilesOnStartup();
 
-    const cliFiles = await invoke<string[]>("cmd_get_cli_files");
-    for (const p of cliFiles) {
-      await this.openFilePath(p);
+      const cliFiles = await invoke<string[]>("cmd_get_cli_files");
+      for (const p of cliFiles) {
+        await this.openFilePath(p);
+      }
+    } finally {
+      this.isRestoringSession = false;
     }
     this.applyEditorFont();
     this.updateStatusBar();
@@ -351,6 +360,7 @@ class SifreliApp {
     this.updateWindowTitle();
     this.updateStatusBar();
     this.editor.focus();
+    void this.syncSessionFiles();
   }
 
   private onActiveDocChanged(): void {
@@ -651,6 +661,7 @@ class SifreliApp {
     } else {
       this.renderTabs();
     }
+    await this.syncSessionFiles();
     return true;
   }
 
@@ -671,6 +682,7 @@ class SifreliApp {
     }
     this.activeTabId = null;
     this.newTab();
+    await this.syncSessionFiles();
     return true;
   }
 
@@ -859,6 +871,7 @@ class SifreliApp {
     this.updateWindowTitle();
     this.updateStatusBar();
     await this.recordRecentFile(resp.path);
+    await this.syncSessionFiles();
 
     if (!resp.is_encrypted) {
       this.toast.show("This file is not encrypted.", "warning", 4200);
@@ -1017,6 +1030,7 @@ class SifreliApp {
       this.updateWindowTitle();
       this.updateStatusBar();
       await this.recordRecentFile(targetPath);
+      await this.syncSessionFiles();
 
       if (saveRes.backup_error) {
         this.toast.show(
@@ -1107,19 +1121,52 @@ class SifreliApp {
     }
   }
 
+  private collectSessionFiles(): {
+    openFiles: string[];
+    activeFile: string | null;
+  } {
+    const seen = new Set<string>();
+    const openFiles: string[] = [];
+    for (const tab of this.tabs) {
+      if (tab.filePath && !seen.has(tab.filePath.toLowerCase())) {
+        seen.add(tab.filePath.toLowerCase());
+        openFiles.push(tab.filePath);
+      }
+    }
+    const cur = this.activeTab();
+    return { openFiles, activeFile: cur?.filePath ?? null };
+  }
+
+  private async syncSessionFiles(): Promise<void> {
+    if (this.isRestoringSession || this.lockScreen?.isLocked()) return;
+    let nextOpen: string[] = [];
+    let nextActive: string | null = null;
+    if (this.settings.reload_files_on_startup) {
+      const collected = this.collectSessionFiles();
+      nextOpen = collected.openFiles;
+      nextActive = collected.activeFile;
+    }
+    const prevOpen = this.settings.last_open_files || [];
+    const prevActive = this.settings.last_active_file ?? null;
+    const sameList =
+      prevOpen.length === nextOpen.length &&
+      prevOpen.every((p, i) => p === nextOpen[i]);
+    if (sameList && prevActive === nextActive) return;
+
+    this.settings.last_open_files = nextOpen;
+    this.settings.last_active_file = nextActive;
+    try {
+      await invoke("cmd_save_settings", { newSettings: this.settings });
+    } catch {
+      // ignore transient save errors during tab changes
+    }
+  }
+
   private async persistSessionOnClose(): Promise<void> {
     if (this.settings.reload_files_on_startup) {
-      const seen = new Set<string>();
-      const openFiles: string[] = [];
-      for (const tab of this.tabs) {
-        if (tab.filePath && !seen.has(tab.filePath.toLowerCase())) {
-          seen.add(tab.filePath.toLowerCase());
-          openFiles.push(tab.filePath);
-        }
-      }
-      const cur = this.activeTab();
+      const { openFiles, activeFile } = this.collectSessionFiles();
       this.settings.last_open_files = openFiles;
-      this.settings.last_active_file = cur?.filePath ?? null;
+      this.settings.last_active_file = activeFile;
     } else {
       this.settings.last_open_files = [];
       this.settings.last_active_file = null;
@@ -2243,16 +2290,20 @@ class SifreliApp {
     }
 
     const moveFile = this.settings.archive_move_file !== false;
-    const actionDesc = moveFile
-      ? `Are you sure you want to move '${this.tabName(tab)}' to the archive?\n\nArchive folder: ${archiveFolder}\n\nThe file will be removed from its current location and closed in the editor.`
-      : `Are you sure you want to copy '${this.tabName(tab)}' to the archive?\n\nArchive folder: ${archiveFolder}`;
-    const confirmed = await showConfirmDialog(
-      "Archive File",
-      actionDesc,
-      "Archive",
-      "Cancel"
-    );
-    if (!confirmed) return;
+    const shouldConfirm = !moveFile || this.settings.archive_confirm_move !== false;
+    if (shouldConfirm) {
+      const confirmRes = await showArchiveConfirmDialog({
+        fileName: this.tabName(tab),
+        archiveFolder,
+        moveFile,
+        isEncrypted: tab.isEncrypted,
+      });
+      if (!confirmRes.confirmed) return;
+      if (moveFile && confirmRes.dontAskAgain) {
+        this.settings.archive_confirm_move = false;
+        await this.saveSettingsNow();
+      }
+    }
 
     this.saveActiveStateToTab();
 
@@ -2507,6 +2558,14 @@ class SifreliApp {
     }
     this.settings = res.settings;
     this.settings.master_password_verifier = res.masterVerifier;
+    if (this.settings.reload_files_on_startup) {
+      const { openFiles, activeFile } = this.collectSessionFiles();
+      this.settings.last_open_files = openFiles;
+      this.settings.last_active_file = activeFile;
+    } else {
+      this.settings.last_open_files = [];
+      this.settings.last_active_file = null;
+    }
     await this.saveSettingsNow();
     applyThemeToDocument(this.settings);
     this.toolbar.setVisible(this.settings.show_toolbar !== false);
