@@ -1100,7 +1100,6 @@ class SifreliApp {
       if (hasUnsaved) {
         return;
       }
-      await this.persistSessionOnClose();
       this.isClosingConfirmed = true;
       await invoke("cmd_exit_app");
       return;
@@ -2462,7 +2461,8 @@ class SifreliApp {
     this.closeAllMenus();
     this.findReplacePanel.hide();
     this.findInFilesPanel.hide();
-    // Dismiss any open modal dialogs so they cannot sit behind the lock screen
+    // Dismiss any open modal dialogs and remove any hidden print iframe
+    document.getElementById("sifreliPrintFrame")?.remove();
     document
       .querySelectorAll<HTMLButtonElement>(".modal-backdrop .modal-close")
       .forEach((btn) => btn.click());

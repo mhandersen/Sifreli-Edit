@@ -21,6 +21,7 @@ pub struct FolderSearchHit {
 }
 
 const MAX_RETURNED_HITS: usize = 2_000;
+const MAX_SEARCH_FILE_BYTES: u64 = 25 * 1024 * 1024; // 25 MiB cap per file during folder search
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FolderSearchResult {
@@ -145,6 +146,13 @@ pub fn search_folder_blocking(
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_default();
         if ext != "sifr" && ext != "txt" {
+            continue;
+        }
+        if entry
+            .metadata()
+            .map(|m| m.len() > MAX_SEARCH_FILE_BYTES)
+            .unwrap_or(true)
+        {
             continue;
         }
 

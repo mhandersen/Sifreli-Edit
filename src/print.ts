@@ -1,4 +1,6 @@
-import type { AppSettings } from "./types";
+import { EDITOR_FONT_PRESETS, type AppSettings } from "./types";
+
+const ALLOWED_PRINT_FONTS = new Set(EDITOR_FONT_PRESETS.map(([fam]) => fam));
 
 function escapeHtml(s: string): string {
   return s
@@ -49,6 +51,9 @@ export function printDocument(opts: PrintDocumentOptions): void {
     ? opts.editorTextColor.trim()
     : "#000000";
   const textColor = ignoreTextColor ? "#000000" : safeEditorColor;
+  const safeFontFamily = ALLOWED_PRINT_FONTS.has(opts.fontFamily)
+    ? opts.fontFamily
+    : "Consolas";
   const headerLeft = escapeCssString(opts.title);
   const headerRight = escapeCssString(formatPrintTimestamp(new Date()));
 
@@ -132,7 +137,7 @@ export function printDocument(opts: PrintDocumentOptions): void {
       padding: 0;
       background: #ffffff;
       color: ${textColor};
-      font-family: "${escapeCssString(opts.fontFamily)}", monospace;
+      font-family: "${escapeCssString(safeFontFamily)}", monospace;
       font-size: ${opts.fontSizePt}pt;
       line-height: 1.4;
       ${startPage > 1 ? `counter-reset: page ${startPage - 1};` : ""}
@@ -204,6 +209,10 @@ export function printDocument(opts: PrintDocumentOptions): void {
     setTimeout(() => iframe.remove(), 250);
   };
   win.onafterprint = cleanup;
+  // Fallback cleanup so hidden plaintext print DOM never lingers indefinitely
+  setTimeout(() => {
+    if (iframe.isConnected) iframe.remove();
+  }, 60_000);
 
   setTimeout(() => {
     win.focus();

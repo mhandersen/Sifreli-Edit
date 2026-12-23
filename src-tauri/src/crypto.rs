@@ -169,6 +169,17 @@ pub fn derive_key(
     lanes: u32,
     memory_cost: u32,
 ) -> Result<Zeroizing<[u8; KEY_SIZE]>, CryptoError> {
+    if iterations < 1
+        || lanes < 1
+        || memory_cost < 8
+        || iterations > MAX_ARGON2_ITERATIONS
+        || lanes > MAX_ARGON2_LANES
+        || memory_cost > MAX_ARGON2_MEMORY_COST
+    {
+        return Err(CryptoError::CorruptedFile(
+            "KDF parameters out of safe bounds.".into(),
+        ));
+    }
     let params = Params::new(memory_cost, iterations, lanes, Some(KEY_SIZE))
         .map_err(|e| CryptoError::CorruptedFile(format!("Invalid Argon2id params: {e}")))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
@@ -274,7 +285,23 @@ pub fn encrypt_file_with_params(
 }
 
 pub fn is_sifr_payload(raw_bytes: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(raw_bytes) else {
+    // Fast pre-check so large plaintext files never allocate a JSON AST
+    let trimmed = raw_bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|i| &raw_bytes[i..])
+        .unwrap_or(&[]);
+    if !trimmed.starts_with(b"{") {
+        return false;
+    }
+    let prefix_len = trimmed.len().min(512);
+    let Ok(prefix) = std::str::from_utf8(&trimmed[..prefix_len]) else {
+        return false;
+    };
+    if !prefix.contains(FILE_MAGIC) {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(trimmed) else {
         return false;
     };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(text) else {
@@ -287,6 +314,25 @@ pub fn is_sifr_payload(raw_bytes: &[u8]) -> bool {
         && obj.contains_key("salt")
         && obj.contains_key("nonce")
         && obj.contains_key("ciphertext")
+}
+
+pub fn extract_kdf_params(raw_bytes: &[u8]) -> Option<KdfParams> {
+    let env: SifrEnvelope = serde_json::from_slice(raw_bytes).ok()?;
+    if env.magic != FILE_MAGIC
+        || env.memory_cost < 8
+        || env.memory_cost > MAX_ARGON2_MEMORY_COST
+        || env.iterations < 1
+        || env.iterations > MAX_ARGON2_ITERATIONS
+        || env.lanes < 1
+        || env.lanes > MAX_ARGON2_LANES
+    {
+        return None;
+    }
+    Some(KdfParams {
+        memory_cost: env.memory_cost,
+        iterations: env.iterations,
+        lanes: env.lanes,
+    })
 }
 
 pub fn decrypt_text(raw_bytes: &[u8], password: &str) -> Result<String, CryptoError> {

@@ -90,12 +90,17 @@ fn get_app_info() -> AppInfo {
 }
 
 #[tauri::command]
-fn cmd_load_settings() -> AppSettings {
-    settings::load_settings()
+fn cmd_load_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
+    ensure_unlocked(&state)?;
+    Ok(settings::load_settings())
 }
 
 #[tauri::command]
-fn cmd_save_settings(new_settings: AppSettings) -> Result<(), String> {
+fn cmd_save_settings(
+    new_settings: AppSettings,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    ensure_unlocked(&state)?;
     settings::save_settings(&new_settings)
 }
 
@@ -146,11 +151,15 @@ fn cmd_get_cli_files(state: State<'_, AppState>) -> Vec<String> {
 }
 
 #[tauri::command]
-fn cmd_filter_existing_files(paths: Vec<String>) -> Vec<String> {
-    paths
+fn cmd_filter_existing_files(
+    paths: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, String> {
+    ensure_unlocked(&state)?;
+    Ok(paths
         .into_iter()
         .filter(|p| Path::new(p).is_file())
-        .collect()
+        .collect())
 }
 
 #[tauri::command]

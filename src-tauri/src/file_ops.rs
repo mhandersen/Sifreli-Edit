@@ -2,13 +2,45 @@
 
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::crypto::{self, CryptoError, FileMetadata};
+
+const MAX_OPEN_FILE_BYTES: u64 = 50 * 1024 * 1024; // 50 MiB
+const MAX_SCAN_FILE_BYTES: u64 = 25 * 1024 * 1024; // 25 MiB
+
+/// Rejects UNC paths (preventing outbound SMB/NTLM leaks), device paths,
+/// relative/traversal paths (`..`), and overwriting Sifreli's own `settings.json`.
+fn is_safe_restore_path(path_str: &str) -> bool {
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return false;
+    }
+    let p = Path::new(trimmed);
+    if !p.is_absolute() {
+        return false;
+    }
+    for comp in p.components() {
+        if matches!(comp, Component::ParentDir) {
+            return false;
+        }
+    }
+    let settings_p = crate::settings::settings_path();
+    if p.to_string_lossy()
+        .eq_ignore_ascii_case(&settings_p.to_string_lossy())
+    {
+        return false;
+    }
+    true
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct BackupOptions {
@@ -147,6 +179,17 @@ pub fn open_file_blocking(
     master_password: Option<&str>,
 ) -> OpenFileResponse {
     let path = Path::new(path_str);
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.len() > MAX_OPEN_FILE_BYTES {
+            return OpenFileResponse::Error {
+                path: path_str.to_string(),
+                message: format!(
+                    "File exceeds maximum supported size ({} MiB).",
+                    MAX_OPEN_FILE_BYTES / (1024 * 1024)
+                ),
+            };
+        }
+    }
     let raw = match fs::read(path) {
         Ok(b) => b,
         Err(e) => {
@@ -414,7 +457,15 @@ pub fn list_archived_files_blocking(
 
     for item in rd.filter_map(|e| e.ok()) {
         let path = item.path();
-        if !path.is_file() {
+        // Use symlink_metadata to never follow symlinks to outside files or UNC shares
+        let Ok(sym_meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+            continue;
+        }
+        let size = sym_meta.len();
+        if size > MAX_SCAN_FILE_BYTES {
             continue;
         }
         let ext = path
@@ -426,8 +477,6 @@ pub fn list_archived_files_blocking(
             continue;
         }
 
-        let fs_meta = fs::metadata(&path).ok();
-        let size = fs_meta.as_ref().map(|m| m.len()).unwrap_or(0);
         let mtime = file_mtime_secs(&path);
         let file_name = path
             .file_name()
@@ -497,6 +546,14 @@ pub fn unarchive_file_blocking(
     overwrite: bool,
 ) -> Result<UnarchiveFileResponse, String> {
     let archive_path = Path::new(archive_path_str);
+    if let Ok(sym_meta) = fs::symlink_metadata(archive_path) {
+        if sym_meta.file_type().is_symlink() {
+            return Err("Refusing to unarchive a symbolic link.".to_string());
+        }
+        if sym_meta.len() > MAX_OPEN_FILE_BYTES {
+            return Err("Archived file exceeds maximum supported size.".to_string());
+        }
+    }
     let raw = fs::read(archive_path)
         .map_err(|e| format!("Could not read archived file: {e}"))?;
 
@@ -507,10 +564,20 @@ pub fn unarchive_file_blocking(
         .unwrap_or(false)
         || crypto::is_sifr_payload(&raw);
 
-    let (content, mut metadata, used_password): (String, FileMetadata, Option<String>) = if is_sifr {
+    let orig_kdf = if is_sifr {
+        crypto::extract_kdf_params(&raw).unwrap_or_default()
+    } else {
+        crypto::KdfParams::default()
+    };
+
+    let (content, mut metadata, used_password): (
+        String,
+        FileMetadata,
+        Option<Zeroizing<String>>,
+    ) = if is_sifr {
         if let Some(pw) = explicit_password {
             match crypto::decrypt_file(&raw, pw) {
-                Ok((c, m)) => (c, m, Some(pw.to_string())),
+                Ok((c, m)) => (c, m, Some(Zeroizing::new(pw.to_string()))),
                 Err(CryptoError::WrongPassword) => {
                     return Ok(UnarchiveFileResponse::WrongPassword {
                         path: archive_path_str.to_string(),
@@ -520,7 +587,7 @@ pub fn unarchive_file_blocking(
             }
         } else if let Some(mpw) = master_password {
             match crypto::decrypt_file(&raw, mpw) {
-                Ok((c, m)) => (c, m, Some(mpw.to_string())),
+                Ok((c, m)) => (c, m, Some(Zeroizing::new(mpw.to_string()))),
                 Err(CryptoError::WrongPassword) => {
                     return Ok(UnarchiveFileResponse::NeedPassword {
                         path: archive_path_str.to_string(),
@@ -550,7 +617,7 @@ pub fn unarchive_file_blocking(
                 .original_path
                 .as_deref()
                 .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
+                .filter(|s| is_safe_restore_path(s))
                 .map(|s| s.to_string())
         }) {
         Some(t) => t,
@@ -560,6 +627,10 @@ pub fn unarchive_file_blocking(
             });
         }
     };
+
+    if !is_safe_restore_path(&target_str) {
+        return Err("Refusing to restore to an unsafe or remote (UNC) path.".to_string());
+    }
 
     let target_path = Path::new(&target_str);
     if target_path.exists() && !overwrite {
@@ -584,8 +655,10 @@ pub fn unarchive_file_blocking(
     let bytes = if is_sifr {
         let pw = used_password
             .as_deref()
+            .map(|s| s.as_str())
             .ok_or_else(|| "Missing password for re-encryption.".to_string())?;
-        crypto::encrypt_file(&content, Some(&metadata), pw).map_err(|e| e.to_string())?
+        crypto::encrypt_file_with_params(&content, Some(&metadata), pw, orig_kdf)
+            .map_err(|e| e.to_string())?
     } else {
         content.as_bytes().to_vec()
     };
@@ -916,6 +989,57 @@ mod tests {
             }
             other => panic!("Expected Ok after unarchive, got {other:?}"),
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unarchive_rejects_unc_and_traversal_and_preserves_kdf_strength() {
+        let base = env::temp_dir().join("sifreli_tauri_unarchive_sec_test");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // 1. Malicious UNC original_path -> must return NeedTargetPath (never touch UNC)
+        let unc_file = base.join("unc.sifr");
+        let unc_meta = FileMetadata {
+            archived: true,
+            archived_at: Some(1_735_000_000),
+            original_path: Some(r"\\attacker.example\share\leak.sifr".into()),
+            ..Default::default()
+        };
+        let high_kdf = crypto::kdf_params_for_preset(Some("high"));
+        let raw_unc =
+            crypto::encrypt_file_with_params("hello", Some(&unc_meta), "pw", high_kdf).unwrap();
+        atomic_write(&unc_file, &raw_unc).unwrap();
+
+        match unarchive_file_blocking(unc_file.to_str().unwrap(), Some("pw"), None, None, false)
+            .unwrap()
+        {
+            UnarchiveFileResponse::NeedTargetPath { .. } => {}
+            other => panic!("Expected NeedTargetPath for UNC path, got {other:?}"),
+        }
+
+        // 2. Traversal path (..) -> must also be rejected
+        assert!(!is_safe_restore_path(r"C:\Work\..\Windows\evil.sifr"));
+        assert!(!is_safe_restore_path(r"\\server\share\file.sifr"));
+
+        // 3. Restoring with safe override preserves High KDF params (128 MiB, 4 iter)
+        let restored = base.join("restored.sifr");
+        match unarchive_file_blocking(
+            unc_file.to_str().unwrap(),
+            Some("pw"),
+            None,
+            Some(restored.to_str().unwrap()),
+            false,
+        )
+        .unwrap()
+        {
+            UnarchiveFileResponse::Unarchived { .. } => {}
+            other => panic!("Expected Unarchived, got {other:?}"),
+        }
+        let restored_raw = fs::read(&restored).unwrap();
+        let preserved = crypto::extract_kdf_params(&restored_raw).unwrap();
+        assert_eq!(preserved, high_kdf);
 
         let _ = fs::remove_dir_all(&base);
     }
