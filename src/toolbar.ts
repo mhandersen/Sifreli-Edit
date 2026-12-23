@@ -4,6 +4,7 @@ export interface ToolbarActions {
   onSave: () => void;
   onSaveAll: () => void;
   onPrint: () => void;
+  onFileInfo: () => void;
   onCut: () => void;
   onCopy: () => void;
   onPaste: () => void;
@@ -31,6 +32,7 @@ const SVG = {
   save: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>`,
   saveAll: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h9l5 5v9a2 2 0 0 1-2 2z"/><polyline points="15 21 15 14 7 14 7 21"/><path d="M7 5V3h11l3 3v11h-2"/></svg>`,
   print: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>`,
+  fileInfo: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="17" x2="12" y2="13"/><line x1="12" y1="10" x2="12.01" y2="10"/></svg>`,
   cut: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/></svg>`,
   copy: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
   paste: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/></svg>`,
@@ -55,6 +57,7 @@ export class AppToolbar {
       { id: "save", title: "Save (Ctrl+S)", svg: SVG.save, colorGroup: 1, onClick: actions.onSave },
       { id: "saveAll", title: "Save All (Ctrl+Alt+S)", svg: SVG.saveAll, colorGroup: 1, onClick: actions.onSaveAll },
       { id: "print", title: "Print... (Ctrl+P)", svg: SVG.print, colorGroup: 1, onClick: actions.onPrint },
+      { id: "fileInfo", title: "File Info...", svg: SVG.fileInfo, colorGroup: 1, onClick: actions.onFileInfo },
       { sep: true },
       { id: "cut", title: "Cut (Ctrl+X)", svg: SVG.cut, colorGroup: 2, onClick: actions.onCut },
       { id: "copy", title: "Copy (Ctrl+C)", svg: SVG.copy, colorGroup: 2, onClick: actions.onCopy },

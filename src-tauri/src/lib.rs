@@ -11,7 +11,7 @@ use serde::Serialize;
 use tauri::State;
 use zeroize::Zeroizing;
 
-use crate::crypto::{MasterVerifier, CIPHER_NAME, KDF_NAME};
+use crate::crypto::{FileMetadata, MasterVerifier, CIPHER_NAME, KDF_NAME};
 use crate::file_ops::{BackupOptions, OpenFileResponse, SaveFileResponse};
 use crate::search::FolderSearchResult;
 use crate::settings::AppSettings;
@@ -77,6 +77,36 @@ fn cmd_load_settings() -> AppSettings {
 #[tauri::command]
 fn cmd_save_settings(new_settings: AppSettings) -> Result<(), String> {
     settings::save_settings(&new_settings)
+}
+
+#[tauri::command]
+fn cmd_export_settings(path: String, mut export_settings: AppSettings) -> Result<(), String> {
+    // Never export Master Password verifier (salt/hash) or Master Password state
+    export_settings.master_password_verifier = None;
+    export_settings.master_password_enabled = false;
+    export_settings.auto_encrypt_with_master = false;
+
+    let json = serde_json::to_string_pretty(&export_settings)
+        .map_err(|e| format!("Failed to serialize settings: {e}"))?;
+    std::fs::write(&path, json).map_err(|e| format!("Failed to write settings file: {e}"))
+}
+
+#[tauri::command]
+fn cmd_import_settings(path: String) -> Result<AppSettings, String> {
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("Failed to read settings file: {e}"))?;
+    let val: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("Invalid JSON file: {e}"))?;
+    if !val.is_object() {
+        return Err("Invalid settings file: expected a JSON object.".to_string());
+    }
+    let mut imported = serde_json::from_value::<AppSettings>(val)
+        .map_err(|e| format!("Invalid settings format: {e}"))?;
+    // Strip any verifier/master fields from imported files so local security config is preserved
+    imported.master_password_verifier = None;
+    imported.master_password_enabled = false;
+    imported.auto_encrypt_with_master = false;
+    Ok(imported)
 }
 
 #[tauri::command]
@@ -238,6 +268,7 @@ async fn cmd_save_file(
     use_master: bool,
     use_session_password: bool,
     backup: Option<BackupOptions>,
+    metadata: Option<FileMetadata>,
     state: State<'_, AppState>,
 ) -> Result<SaveFileResponse, String> {
     let resolved_pw: Option<Zeroizing<String>> = if !encrypted {
@@ -273,6 +304,7 @@ async fn cmd_save_file(
             encrypted,
             resolved_pw.as_deref().map(|s| s.as_str()),
             backup.as_ref(),
+            metadata.as_ref(),
         )
     })
     .await
@@ -297,6 +329,7 @@ async fn cmd_search_folder(
     query: String,
     case_sensitive: bool,
     whole_word: bool,
+    include_metadata: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<FolderSearchResult, String> {
     let mpw = state
@@ -304,6 +337,7 @@ async fn cmd_search_folder(
         .lock()
         .map_err(|_| "State lock poisoned".to_string())?
         .clone();
+    let search_meta = include_metadata.unwrap_or(true);
 
     tauri::async_runtime::spawn_blocking(move || {
         search::search_folder_blocking(
@@ -311,6 +345,7 @@ async fn cmd_search_folder(
             &query,
             case_sensitive,
             whole_word,
+            search_meta,
             mpw.as_deref().map(|s| s.as_str()),
         )
     })
@@ -345,6 +380,8 @@ pub fn run() {
             get_app_info,
             cmd_load_settings,
             cmd_save_settings,
+            cmd_export_settings,
+            cmd_import_settings,
             cmd_get_cli_files,
             cmd_filter_existing_files,
             cmd_get_master_unlocked,

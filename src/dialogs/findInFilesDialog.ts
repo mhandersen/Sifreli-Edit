@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { SifreliEditor } from "../editor";
+import type { FileMetadata } from "../types";
 import { constrainFloatingToViewport, makeDraggable } from "./findReplaceDialog";
 import { showMessageDialog } from "./confirmDialog";
 
@@ -8,6 +9,7 @@ export interface OpenTabSearchSource {
   id: string;
   name: string;
   text: string;
+  metadata: FileMetadata;
 }
 
 interface FolderSearchHit {
@@ -17,6 +19,7 @@ interface FolderSearchHit {
   col: number;
   length: number;
   preview: string;
+  match_source?: string;
 }
 
 interface FolderSearchResult {
@@ -57,6 +60,7 @@ export class FindInFilesPanel {
   private readonly folderInput: HTMLInputElement;
   private readonly caseCb: HTMLInputElement;
   private readonly wordCb: HTMLInputElement;
+  private readonly metaCb: HTMLInputElement;
   private readonly summaryEl: HTMLDivElement;
   private readonly listEl: HTMLDivElement;
   private readonly searchBtn: HTMLButtonElement;
@@ -99,6 +103,7 @@ export class FindInFilesPanel {
         <div class="checkbox-row">
           <label class="cb-label"><input type="checkbox" class="fif-case" /> Match case</label>
           <label class="cb-label"><input type="checkbox" class="fif-word" /> Whole word</label>
+          <label class="cb-label"><input type="checkbox" class="fif-meta" checked /> Include File Info</label>
           <div style="flex:1"></div>
           <button type="button" class="btn primary fif-search">Search</button>
         </div>
@@ -118,6 +123,7 @@ export class FindInFilesPanel {
     this.folderInput = this.root.querySelector(".fif-folder") as HTMLInputElement;
     this.caseCb = this.root.querySelector(".fif-case") as HTMLInputElement;
     this.wordCb = this.root.querySelector(".fif-word") as HTMLInputElement;
+    this.metaCb = this.root.querySelector(".fif-meta") as HTMLInputElement;
     this.summaryEl = this.root.querySelector(".fif-summary") as HTMLDivElement;
     this.listEl = this.root.querySelector(".fif-results") as HTMLDivElement;
     this.searchBtn = this.root.querySelector(".fif-search") as HTMLButtonElement;
@@ -242,6 +248,7 @@ export class FindInFilesPanel {
 
     const caseSensitive = this.caseCb.checked;
     const wholeWord = this.wordCb.checked;
+    const includeMetadata = this.metaCb.checked;
     const scope = this.scopeSelect.value;
 
     this.entries = [];
@@ -254,6 +261,40 @@ export class FindInFilesPanel {
       let truncated = false;
       const tabs = this.callbacks.getOpenTabs();
       for (const t of tabs) {
+        let fileMatches = 0;
+
+        if (includeMetadata && t.metadata) {
+          const metaFields: Array<[string, string]> = [
+            ["Author", t.metadata.author || ""],
+            ["Description", t.metadata.description || ""],
+            ["Tags", (t.metadata.tags || []).join(", ")],
+          ];
+          for (const [label, value] of metaFields) {
+            if (!value.trim()) continue;
+            const mHits = SifreliEditor.findLineMatchesInText(
+              value,
+              query,
+              caseSensitive,
+              wholeWord
+            );
+            if (mHits.length > 0) {
+              fileMatches++;
+              if (this.entries.length < MAX_DISPLAY_HITS) {
+                this.entries.push({
+                  kind: "tab",
+                  tabId: t.id,
+                  line: 1,
+                  col: 0,
+                  length: 0,
+                  label: `${t.name} [${label}] — ${value.replace(/\s+/g, " ").trim()}`,
+                });
+              } else {
+                truncated = true;
+              }
+            }
+          }
+        }
+
         const hits = SifreliEditor.findLineMatchesInText(
           t.text,
           query,
@@ -261,8 +302,7 @@ export class FindInFilesPanel {
           wholeWord
         );
         if (hits.length > 0) {
-          matchedFiles++;
-          totalMatches += hits.length;
+          fileMatches += hits.length;
           for (const h of hits) {
             if (this.entries.length < MAX_DISPLAY_HITS) {
               this.entries.push({
@@ -277,6 +317,11 @@ export class FindInFilesPanel {
               truncated = true;
             }
           }
+        }
+
+        if (fileMatches > 0) {
+          matchedFiles++;
+          totalMatches += fileMatches;
         }
       }
       this.summaryEl.textContent = truncated
@@ -301,6 +346,7 @@ export class FindInFilesPanel {
         query,
         caseSensitive,
         wholeWord,
+        includeMetadata,
       });
       for (const h of res.hits) {
         this.entries.push({
@@ -309,7 +355,9 @@ export class FindInFilesPanel {
           line: h.line,
           col: h.col,
           length: h.length,
-          label: `${h.file_name}:${h.line} — ${h.preview}`,
+          label: h.match_source
+            ? `${h.file_name} [${h.match_source}] — ${h.preview}`
+            : `${h.file_name}:${h.line} — ${h.preview}`,
         });
       }
       let summary = res.truncated

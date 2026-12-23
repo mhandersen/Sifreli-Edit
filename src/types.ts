@@ -11,6 +11,7 @@ export interface MasterVerifier {
 
 export interface AppSettings {
   language: string;
+  default_author: string;
   theme: "dark" | "medium" | "bright" | string;
   color_overrides: Record<string, Record<string, string>>;
   show_toolbar: boolean;
@@ -25,6 +26,7 @@ export interface AppSettings {
   auto_lock_minutes: number;
   lock_screen_matrix_rain: boolean;
   enforce_encryption: boolean;
+  working_folder: string;
   backup_on_save: boolean;
   backup_folder: string;
   backup_filename_suffix: string;
@@ -54,6 +56,16 @@ export interface AppSettings {
   [extra: string]: unknown;
 }
 
+export interface FileMetadata {
+  author: string;
+  description: string;
+  tags: string[];
+}
+
+export function emptyFileMetadata(defaultAuthor = ""): FileMetadata {
+  return { author: defaultAuthor.trim(), description: "", tags: [] };
+}
+
 export type OpenFileResponse =
   | {
       status: "ok";
@@ -62,6 +74,7 @@ export type OpenFileResponse =
       is_encrypted: boolean;
       used_master: boolean;
       mtime: number;
+      metadata: FileMetadata;
     }
   | { status: "need_password"; path: string; master_failed: boolean }
   | { status: "wrong_password"; path: string }
@@ -81,6 +94,7 @@ export interface TabDoc {
   isModified: boolean;
   mtime: number;
   fontZoom: number;
+  metadata: FileMetadata;
   editorState: EditorState;
   customTitle?: string;
 }

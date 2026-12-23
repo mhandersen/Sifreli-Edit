@@ -14,6 +14,7 @@ use crate::crypto::MasterVerifier;
 #[serde(default)]
 pub struct AppSettings {
     pub language: String,
+    pub default_author: String,
     pub theme: String,
     pub color_overrides: HashMap<String, HashMap<String, String>>,
     pub show_toolbar: bool,
@@ -28,6 +29,7 @@ pub struct AppSettings {
     pub auto_lock_minutes: u32,
     pub lock_screen_matrix_rain: bool,
     pub enforce_encryption: bool,
+    pub working_folder: String,
     pub backup_on_save: bool,
     pub backup_folder: String,
     pub backup_filename_suffix: String,
@@ -62,6 +64,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             language: "en".into(),
+            default_author: String::new(),
             theme: "dark".into(),
             color_overrides: HashMap::new(),
             show_toolbar: true,
@@ -76,6 +79,7 @@ impl Default for AppSettings {
             auto_lock_minutes: 0,
             lock_screen_matrix_rain: true,
             enforce_encryption: false,
+            working_folder: String::new(),
             backup_on_save: false,
             backup_folder: String::new(),
             backup_filename_suffix: String::new(),

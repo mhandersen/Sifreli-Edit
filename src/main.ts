@@ -4,6 +4,7 @@ import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialo
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { showAboutDialog } from "./dialogs/aboutDialog";
 import { showMessageDialog, showUnsavedDialog } from "./dialogs/confirmDialog";
+import { showFileInfoDialog } from "./dialogs/fileInfoDialog";
 import { FindInFilesPanel } from "./dialogs/findInFilesDialog";
 import { FindReplacePanel } from "./dialogs/findReplaceDialog";
 import { showGeneratePasswordDialog } from "./dialogs/generatePasswordDialog";
@@ -24,6 +25,7 @@ import { AppToolbar } from "./toolbar";
 import {
   EDITOR_FONT_PRESETS,
   MONOSPACE_FONTS,
+  emptyFileMetadata,
   type AppSettings,
   type OpenFileResponse,
   type SaveFileResponse,
@@ -125,6 +127,7 @@ class SifreliApp {
       },
       onSaveAll: () => void this.saveAll(),
       onPrint: () => void this.printActiveTab(),
+      onFileInfo: () => void this.openFileInfo(),
       onCut: () => void this.editor.cut(),
       onCopy: () => void this.editor.copy(),
       onPaste: () => void this.editor.paste(),
@@ -177,6 +180,7 @@ class SifreliApp {
             t.id === this.activeTabId
               ? this.editor.getText()
               : t.editorState.doc.toString(),
+          metadata: t.metadata,
         })),
       onActivateTabLocation: (tabId, line, col, length) => {
         this.activateTab(tabId);
@@ -272,6 +276,7 @@ class SifreliApp {
       isModified: false,
       mtime: 0,
       fontZoom: this.settings.editor_font_zoom || 0,
+      metadata: emptyFileMetadata(this.settings.default_author || ""),
       editorState: this.editor.createState(""),
     };
     this.tabs.push(tab);
@@ -586,6 +591,7 @@ class SifreliApp {
         isModified: false,
         mtime: 0,
         fontZoom: this.settings.editor_font_zoom || 0,
+        metadata: emptyFileMetadata(),
         editorState: this.editor.createState(""),
       };
       this.tabs.push(tab);
@@ -595,6 +601,7 @@ class SifreliApp {
     tab.isEncrypted = resp.is_encrypted;
     tab.isModified = false;
     tab.mtime = resp.mtime;
+    tab.metadata = resp.metadata ?? emptyFileMetadata();
     tab.editorState = this.editor.createState(resp.content);
 
     this.activeTabId = tab.id;
@@ -622,10 +629,14 @@ class SifreliApp {
     const needPathDialog = forceSaveAs || isFirstSave || convertingUnenc;
 
     if (needPathDialog) {
+      const workDir = (this.settings.working_folder || "").trim().replace(/[\\/]+$/, "");
+      const newFileDefault = workDir
+        ? `${workDir}\\${this.tabName(tab)}${FILE_EXTENSION}`
+        : `${this.tabName(tab)}${FILE_EXTENSION}`;
       const defaultPath =
         convertingUnenc && tab.filePath
           ? withSifrExt(tab.filePath)
-          : tab.filePath ?? `${this.tabName(tab)}${FILE_EXTENSION}`;
+          : tab.filePath ?? newFileDefault;
       const filters = enforce
         ? [{ name: "Encrypted Text (*.sifr)", extensions: ["sifr"] }]
         : [
@@ -704,6 +715,7 @@ class SifreliApp {
           folder: this.settings.backup_folder || "",
           suffix: this.settings.backup_filename_suffix || "",
         },
+        metadata: tab.metadata,
       });
       tab.filePath = targetPath;
       tab.isEncrypted = saveEncrypted;
@@ -915,6 +927,8 @@ class SifreliApp {
         const cur = this.activeTab();
         if (cur) void this.saveTab(cur, true);
       });
+      addSep();
+      addItem("File Info...", "", () => void this.openFileInfo());
       addSep();
       addItem("Print...", "Ctrl+P", () => void this.printActiveTab());
       addSep();
@@ -1394,6 +1408,30 @@ class SifreliApp {
     }
     if (text) {
       this.editor.insertTextAtCursors(text);
+    }
+  }
+
+  private async openFileInfo(): Promise<void> {
+    const tab = this.activeTab();
+    if (!tab) return;
+    const updated = await showFileInfoDialog({
+      fileName: this.tabName(tab),
+      filePath: tab.filePath,
+      isEncrypted: tab.isEncrypted,
+      metadata: tab.metadata,
+    });
+    if (!updated) return;
+    const prev = tab.metadata;
+    const changed =
+      prev.author !== updated.author ||
+      prev.description !== updated.description ||
+      prev.tags.length !== updated.tags.length ||
+      prev.tags.some((t, i) => t !== updated.tags[i]);
+    if (changed) {
+      tab.metadata = updated;
+      tab.isModified = true;
+      this.renderTabs();
+      this.updateWindowTitle();
     }
   }
 
@@ -1904,6 +1942,7 @@ class SifreliApp {
       isModified: false,
       mtime: 0,
       fontZoom: 0,
+      metadata: emptyFileMetadata(),
       editorState: this.editor.createState(text),
       customTitle: "Keyboard Map",
     };

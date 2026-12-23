@@ -43,6 +43,24 @@ impl std::fmt::Display for CryptoError {
 
 impl std::error::Error for CryptoError {}
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileMetadata {
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+impl FileMetadata {
+    pub fn is_empty(&self) -> bool {
+        self.author.trim().is_empty()
+            && self.description.trim().is_empty()
+            && self.tags.iter().all(|t| t.trim().is_empty())
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct SifrEnvelope {
     magic: String,
@@ -59,6 +77,10 @@ struct SifrEnvelope {
     salt: String,
     nonce: String,
     ciphertext: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    meta_nonce: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    meta_ciphertext: Option<String>,
 }
 
 fn default_iterations() -> u32 {
@@ -105,6 +127,14 @@ pub fn derive_key(
 }
 
 pub fn encrypt_text(plaintext: &str, password: &str) -> Result<Vec<u8>, CryptoError> {
+    encrypt_file(plaintext, None, password)
+}
+
+pub fn encrypt_file(
+    plaintext: &str,
+    metadata: Option<&FileMetadata>,
+    password: &str,
+) -> Result<Vec<u8>, CryptoError> {
     let mut salt = [0u8; SALT_SIZE];
     let mut nonce_bytes = [0u8; NONCE_SIZE];
     let mut rng = rand::thread_rng();
@@ -126,6 +156,26 @@ pub fn encrypt_text(plaintext: &str, password: &str) -> Result<Vec<u8>, CryptoEr
         .encrypt(nonce, plaintext.as_bytes())
         .map_err(|e| CryptoError::Internal(format!("AES-GCM encrypt failed: {e}")))?;
 
+    let (meta_nonce, meta_ciphertext) = match metadata {
+        Some(meta) if !meta.is_empty() => {
+            let mut m_nonce_bytes = [0u8; NONCE_SIZE];
+            loop {
+                rng.fill_bytes(&mut m_nonce_bytes);
+                if m_nonce_bytes != nonce_bytes {
+                    break;
+                }
+            }
+            let meta_json = serde_json::to_vec(meta)
+                .map_err(|e| CryptoError::Internal(format!("Metadata JSON serialize failed: {e}")))?;
+            let m_nonce = Nonce::from_slice(&m_nonce_bytes);
+            let m_ct = cipher
+                .encrypt(m_nonce, meta_json.as_ref())
+                .map_err(|e| CryptoError::Internal(format!("Metadata AES-GCM encrypt failed: {e}")))?;
+            (Some(BASE64.encode(m_nonce_bytes)), Some(BASE64.encode(m_ct)))
+        }
+        _ => (None, None),
+    };
+
     let envelope = SifrEnvelope {
         magic: FILE_MAGIC.to_string(),
         version: FORMAT_VERSION,
@@ -137,6 +187,8 @@ pub fn encrypt_text(plaintext: &str, password: &str) -> Result<Vec<u8>, CryptoEr
         salt: BASE64.encode(salt),
         nonce: BASE64.encode(nonce_bytes),
         ciphertext: BASE64.encode(ciphertext),
+        meta_nonce,
+        meta_ciphertext,
     };
 
     serde_json::to_vec_pretty(&envelope)
@@ -160,6 +212,13 @@ pub fn is_sifr_payload(raw_bytes: &[u8]) -> bool {
 }
 
 pub fn decrypt_text(raw_bytes: &[u8], password: &str) -> Result<String, CryptoError> {
+    decrypt_file(raw_bytes, password).map(|(text, _)| text)
+}
+
+pub fn decrypt_file(
+    raw_bytes: &[u8],
+    password: &str,
+) -> Result<(String, FileMetadata), CryptoError> {
     let env: SifrEnvelope = serde_json::from_slice(raw_bytes)
         .map_err(|_| CryptoError::CorruptedFile("Invalid JSON structure.".into()))?;
 
@@ -204,8 +263,31 @@ pub fn decrypt_text(raw_bytes: &[u8], password: &str) -> Result<String, CryptoEr
         .decrypt(nonce, ciphertext.as_ref())
         .map_err(|_| CryptoError::WrongPassword)?;
 
-    String::from_utf8(plaintext_bytes)
-        .map_err(|_| CryptoError::CorruptedFile("Decrypted content is not valid UTF-8.".into()))
+    let text = String::from_utf8(plaintext_bytes)
+        .map_err(|_| CryptoError::CorruptedFile("Decrypted content is not valid UTF-8.".into()))?;
+
+    let metadata = match (env.meta_nonce.as_deref(), env.meta_ciphertext.as_deref()) {
+        (Some(mn_b64), Some(mc_b64)) => {
+            let mn_bytes = BASE64
+                .decode(mn_b64)
+                .map_err(|_| CryptoError::CorruptedFile("Invalid metadata nonce base64.".into()))?;
+            let mc_bytes = BASE64
+                .decode(mc_b64)
+                .map_err(|_| CryptoError::CorruptedFile("Invalid metadata ciphertext base64.".into()))?;
+            if mn_bytes.len() != NONCE_SIZE {
+                return Err(CryptoError::CorruptedFile("Invalid metadata nonce size.".into()));
+            }
+            let m_nonce = Nonce::from_slice(&mn_bytes);
+            let m_plain = cipher
+                .decrypt(m_nonce, mc_bytes.as_ref())
+                .map_err(|_| CryptoError::WrongPassword)?;
+            serde_json::from_slice::<FileMetadata>(&m_plain)
+                .map_err(|_| CryptoError::CorruptedFile("Invalid encrypted metadata JSON.".into()))?
+        }
+        _ => FileMetadata::default(),
+    };
+
+    Ok((text, metadata))
 }
 
 pub fn create_master_verifier(password: &str) -> Result<MasterVerifier, CryptoError> {
@@ -267,6 +349,23 @@ mod tests {
         assert!(is_sifr_payload(&c1));
         assert_eq!(decrypt_text(&c1, pw).expect("decrypt c1"), msg);
         assert_eq!(decrypt_text(&c2, pw).expect("decrypt c2"), msg);
+    }
+
+    #[test]
+    fn round_trip_encrypt_decrypt_with_metadata() {
+        let meta = FileMetadata {
+            author: "Michael Holm Andersen".into(),
+            description: "Server credentials and recovery notes".into(),
+            tags: vec!["work".into(), "servers".into(), "2026".into()],
+        };
+        let raw = encrypt_file("Body text here", Some(&meta), "SecretPw!2026").expect("encrypt");
+        let raw_str = String::from_utf8_lossy(&raw);
+        assert!(!raw_str.contains("Michael"), "metadata must be encrypted");
+        assert!(!raw_str.contains("servers"), "tags must be encrypted");
+
+        let (text, decoded_meta) = decrypt_file(&raw, "SecretPw!2026").expect("decrypt");
+        assert_eq!(text, "Body text here");
+        assert_eq!(decoded_meta, meta);
     }
 
     #[test]

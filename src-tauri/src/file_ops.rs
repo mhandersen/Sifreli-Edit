@@ -6,7 +6,7 @@ use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{self, CryptoError};
+use crate::crypto::{self, CryptoError, FileMetadata};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct BackupOptions {
@@ -31,6 +31,7 @@ pub enum OpenFileResponse {
         is_encrypted: bool,
         used_master: bool,
         mtime: u64,
+        metadata: FileMetadata,
     },
     #[serde(rename = "need_password")]
     NeedPassword {
@@ -87,18 +88,20 @@ pub fn open_file_blocking(
             is_encrypted: false,
             used_master: false,
             mtime,
+            metadata: FileMetadata::default(),
         };
     }
 
     // 1. Explicit password supplied by user prompt
     if let Some(pw) = explicit_password {
-        return match crypto::decrypt_text(&raw, pw) {
-            Ok(content) => OpenFileResponse::Ok {
+        return match crypto::decrypt_file(&raw, pw) {
+            Ok((content, metadata)) => OpenFileResponse::Ok {
                 path: path_str.to_string(),
                 content,
                 is_encrypted: true,
                 used_master: false,
                 mtime,
+                metadata,
             },
             Err(CryptoError::WrongPassword) => OpenFileResponse::WrongPassword {
                 path: path_str.to_string(),
@@ -114,13 +117,14 @@ pub fn open_file_blocking(
 
     // 2. If Master Password is unlocked, always try it first silently
     if let Some(mpw) = master_password {
-        return match crypto::decrypt_text(&raw, mpw) {
-            Ok(content) => OpenFileResponse::Ok {
+        return match crypto::decrypt_file(&raw, mpw) {
+            Ok((content, metadata)) => OpenFileResponse::Ok {
                 path: path_str.to_string(),
                 content,
                 is_encrypted: true,
                 used_master: true,
                 mtime,
+                metadata,
             },
             Err(CryptoError::WrongPassword) => OpenFileResponse::NeedPassword {
                 path: path_str.to_string(),
@@ -196,11 +200,12 @@ pub fn save_file_blocking(
     encrypted: bool,
     password: Option<&str>,
     backup: Option<&BackupOptions>,
+    metadata: Option<&FileMetadata>,
 ) -> Result<SaveFileResponse, String> {
     let path = Path::new(path_str);
     let bytes: Vec<u8> = if encrypted {
         let pw = password.ok_or_else(|| "Missing encryption password.".to_string())?;
-        crypto::encrypt_text(content, pw).map_err(|e| e.to_string())?
+        crypto::encrypt_file(content, metadata, pw).map_err(|e| e.to_string())?
     } else {
         content.as_bytes().to_vec()
     };
@@ -239,7 +244,8 @@ mod tests {
         // 1. Plaintext round-trip
         let txt_path = dir.join("note.txt");
         let txt_str = txt_path.to_str().unwrap();
-        let save_res = save_file_blocking(txt_str, "Hello plain text", false, None, None).unwrap();
+        let save_res =
+            save_file_blocking(txt_str, "Hello plain text", false, None, None, None).unwrap();
         assert!(save_res.mtime > 0);
         assert!(save_res.backup_error.is_none());
         match open_file_blocking(txt_str, None, Some("master")) {
@@ -259,7 +265,15 @@ mod tests {
         // 2. Encrypted with Master Password -> auto-decrypt succeeds
         let sifr_path = dir.join("secret.sifr");
         let sifr_str = sifr_path.to_str().unwrap();
-        save_file_blocking(sifr_str, "Top secret æøå", true, Some("master-pw"), None).unwrap();
+        save_file_blocking(
+            sifr_str,
+            "Top secret æøå",
+            true,
+            Some("master-pw"),
+            None,
+            None,
+        )
+        .unwrap();
         match open_file_blocking(sifr_str, None, Some("master-pw")) {
             OpenFileResponse::Ok {
                 content,
@@ -320,7 +334,8 @@ mod tests {
         };
 
         // First save creates backup dir and writes hejsa-backup.sifr
-        let r1 = save_file_blocking(src_str, "Version 1", true, Some("pw123"), Some(&bk)).unwrap();
+        let r1 = save_file_blocking(src_str, "Version 1", true, Some("pw123"), Some(&bk), None)
+            .unwrap();
         assert!(r1.backup_error.is_none());
         let expected_bk = backup_dir.join("hejsa-backup.sifr");
         assert!(expected_bk.is_file());
@@ -338,7 +353,8 @@ mod tests {
         }
 
         // Second save overwrites hejsa-backup.sifr with Version 2
-        let r2 = save_file_blocking(src_str, "Version 2", true, Some("pw123"), Some(&bk)).unwrap();
+        let r2 = save_file_blocking(src_str, "Version 2", true, Some("pw123"), Some(&bk), None)
+            .unwrap();
         assert!(r2.backup_error.is_none());
         match open_file_blocking(expected_bk.to_str().unwrap(), Some("pw123"), None) {
             OpenFileResponse::Ok { content, .. } => assert_eq!(content, "Version 2"),
@@ -351,8 +367,15 @@ mod tests {
             folder: backup_dir.to_str().unwrap().to_string(),
             suffix: String::new(),
         };
-        let r3 =
-            save_file_blocking(src_str, "Version 3", true, Some("pw123"), Some(&bk_empty)).unwrap();
+        let r3 = save_file_blocking(
+            src_str,
+            "Version 3",
+            true,
+            Some("pw123"),
+            Some(&bk_empty),
+            None,
+        )
+        .unwrap();
         assert!(r3.backup_error.is_none());
         assert!(backup_dir.join("hejsa.sifr").is_file());
 
@@ -362,8 +385,15 @@ mod tests {
             folder: "   ".to_string(),
             suffix: "-backup".to_string(),
         };
-        let r4 = save_file_blocking(src_str, "Version 4", true, Some("pw123"), Some(&bk_missing))
-            .unwrap();
+        let r4 = save_file_blocking(
+            src_str,
+            "Version 4",
+            true,
+            Some("pw123"),
+            Some(&bk_missing),
+            None,
+        )
+        .unwrap();
         assert!(r4.backup_error.is_some());
 
         let _ = fs::remove_dir_all(&base);

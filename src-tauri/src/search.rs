@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::Serialize;
 use walkdir::WalkDir;
 
-use crate::crypto;
+use crate::crypto::{self, FileMetadata};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FolderSearchHit {
@@ -16,6 +16,8 @@ pub struct FolderSearchHit {
     pub col: usize,
     pub length: usize,
     pub preview: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub match_source: Option<String>,
 }
 
 const MAX_RETURNED_HITS: usize = 2_000;
@@ -104,6 +106,7 @@ pub fn search_folder_blocking(
     query: &str,
     case_sensitive: bool,
     whole_word: bool,
+    include_metadata: bool,
     master_password: Option<&str>,
 ) -> Result<FolderSearchResult, String> {
     let root = Path::new(folder);
@@ -149,10 +152,10 @@ pub fn search_folder_blocking(
             continue;
         };
 
-        let text = if ext == "sifr" || crypto::is_sifr_payload(&raw) {
+        let (text, metadata) = if ext == "sifr" || crypto::is_sifr_payload(&raw) {
             if let Some(mpw) = master_password {
-                match crypto::decrypt_text(&raw, mpw) {
-                    Ok(t) => t,
+                match crypto::decrypt_file(&raw, mpw) {
+                    Ok(pair) => pair,
                     Err(_) => {
                         skipped_locked += 1;
                         continue;
@@ -163,34 +166,70 @@ pub fn search_folder_blocking(
                 continue;
             }
         } else {
-            String::from_utf8(raw)
-                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+            let txt = String::from_utf8(raw)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+            (txt, FileMetadata::default())
         };
 
-        let line_hits = find_line_matches(&text, query, case_sensitive, whole_word);
-        if !line_hits.is_empty() {
-            matched_files += 1;
-            total_matches += line_hits.len();
-            let path_str = path.to_string_lossy().into_owned();
-            let file_name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&path_str)
-                .to_string();
-            for (line, col, preview) in line_hits {
-                if hits.len() < MAX_RETURNED_HITS {
-                    hits.push(FolderSearchHit {
-                        path: path_str.clone(),
-                        file_name: file_name.clone(),
-                        line,
-                        col,
-                        length: query_utf16_len,
-                        preview,
-                    });
-                } else {
-                    truncated = true;
+        let mut file_hit_count = 0usize;
+        let path_str = path.to_string_lossy().into_owned();
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&path_str)
+            .to_string();
+
+        if include_metadata {
+            let tags_joined = metadata.tags.join(", ");
+            let meta_fields: [(&str, &str); 3] = [
+                ("Author", metadata.author.as_str()),
+                ("Description", metadata.description.as_str()),
+                ("Tags", tags_joined.as_str()),
+            ];
+            for (label, value) in meta_fields {
+                if value.trim().is_empty() {
+                    continue;
+                }
+                if !find_line_matches(value, query, case_sensitive, whole_word).is_empty() {
+                    file_hit_count += 1;
+                    if hits.len() < MAX_RETURNED_HITS {
+                        hits.push(FolderSearchHit {
+                            path: path_str.clone(),
+                            file_name: file_name.clone(),
+                            line: 1,
+                            col: 0,
+                            length: 0,
+                            preview: value.replace('\n', " ").trim().to_string(),
+                            match_source: Some(label.to_string()),
+                        });
+                    } else {
+                        truncated = true;
+                    }
                 }
             }
+        }
+
+        let line_hits = find_line_matches(&text, query, case_sensitive, whole_word);
+        file_hit_count += line_hits.len();
+        for (line, col, preview) in line_hits {
+            if hits.len() < MAX_RETURNED_HITS {
+                hits.push(FolderSearchHit {
+                    path: path_str.clone(),
+                    file_name: file_name.clone(),
+                    line,
+                    col,
+                    length: query_utf16_len,
+                    preview,
+                    match_source: None,
+                });
+            } else {
+                truncated = true;
+            }
+        }
+
+        if file_hit_count > 0 {
+            matched_files += 1;
+            total_matches += file_hit_count;
         }
     }
 
@@ -225,14 +264,21 @@ mod tests {
             false,
             None,
             None,
+            None,
         )
         .unwrap();
+        let beta_meta = FileMetadata {
+            author: "Alice".into(),
+            description: "Production vault".into(),
+            tags: vec!["finance".into(), "quarterly".into()],
+        };
         save_file_blocking(
             sifr_master.to_str().unwrap(),
             "Another secret token inside",
             true,
             Some("master-pw"),
             None,
+            Some(&beta_meta),
         )
         .unwrap();
         save_file_blocking(
@@ -240,6 +286,7 @@ mod tests {
             "Hidden secret token",
             true,
             Some("other-pw"),
+            None,
             None,
         )
         .unwrap();
@@ -249,6 +296,7 @@ mod tests {
             "secret",
             false,
             true,
+            true,
             Some("master-pw"),
         )
         .unwrap();
@@ -256,6 +304,33 @@ mod tests {
         assert_eq!(res.matched_files, 2);
         assert_eq!(res.skipped_locked, 1);
         assert_eq!(res.hits.len(), 2);
+
+        // Search by tag metadata
+        let tag_res = search_folder_blocking(
+            dir.to_str().unwrap(),
+            "finance",
+            false,
+            true,
+            true,
+            Some("master-pw"),
+        )
+        .unwrap();
+        assert_eq!(tag_res.matched_files, 1);
+        assert_eq!(tag_res.hits.len(), 1);
+        assert_eq!(tag_res.hits[0].match_source.as_deref(), Some("Tags"));
+
+        // Search by author metadata
+        let author_res = search_folder_blocking(
+            dir.to_str().unwrap(),
+            "alice",
+            false,
+            false,
+            true,
+            Some("master-pw"),
+        )
+        .unwrap();
+        assert_eq!(author_res.matched_files, 1);
+        assert_eq!(author_res.hits[0].match_source.as_deref(), Some("Author"));
 
         let _ = fs::remove_dir_all(&dir);
     }

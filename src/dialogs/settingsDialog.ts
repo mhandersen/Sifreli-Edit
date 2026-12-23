@@ -1,7 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { THEMES, THEME_LABELS, normalizeThemeId, type ThemePalette } from "../themes";
 import type { AppSettings, MasterVerifier } from "../types";
+import { showMessageDialog } from "./confirmDialog";
 import { showPasswordDialog } from "./passwordDialog";
 
 interface ColorAreaSpec {
@@ -110,12 +111,28 @@ export function showSettingsDialog(
             </div>
           </div>
           <div class="settings-group">
+            <div class="settings-group-title">File Info</div>
+            <div class="form-row">
+              <label class="form-label" style="width:140px">Default author:</label>
+              <input type="text" class="text-input st-author" placeholder="Optional" style="flex:1" autocomplete="off" />
+            </div>
+            <div class="muted-line">Automatically pre-filled as the Author in File Info for new files.</div>
+          </div>
+          <div class="settings-group">
             <div class="settings-group-title">Startup</div>
             <label class="cb-label">
               <input type="checkbox" class="st-reload" />
               Reload working files on startup
             </label>
             <div class="muted-line">Automatically re-open the files that were open when Sifreli Edit was last closed.</div>
+          </div>
+          <div class="settings-group">
+            <div class="settings-group-title">Transfer Settings</div>
+            <div class="btn-row" style="gap:8px">
+              <button type="button" class="btn st-export">Export Settings...</button>
+              <button type="button" class="btn st-import">Import Settings...</button>
+            </div>
+            <div class="muted-line st-transfer-msg">Export editor settings to a JSON file (Master Password hash/salt are never exported).</div>
           </div>
         `;
         const langSel = contentEl.querySelector(".st-lang") as HTMLSelectElement;
@@ -124,10 +141,73 @@ export function showSettingsDialog(
           draft.language = langSel.value;
         });
 
+        const authorEl = contentEl.querySelector(".st-author") as HTMLInputElement;
+        authorEl.value = draft.default_author || "";
+        authorEl.addEventListener("input", () => {
+          draft.default_author = authorEl.value;
+        });
+
         const reloadCb = contentEl.querySelector(".st-reload") as HTMLInputElement;
         reloadCb.checked = Boolean(draft.reload_files_on_startup);
         reloadCb.addEventListener("change", () => {
           draft.reload_files_on_startup = reloadCb.checked;
+        });
+
+        const transferMsg = contentEl.querySelector(".st-transfer-msg") as HTMLDivElement;
+
+        contentEl.querySelector(".st-export")!.addEventListener("click", async () => {
+          const dest = await saveDialog({
+            title: "Export Settings",
+            defaultPath: "sifreli-edit-settings.json",
+            filters: [{ name: "JSON Files (*.json)", extensions: ["json"] }],
+          });
+          if (!dest) return;
+          try {
+            await invoke("cmd_export_settings", {
+              path: dest,
+              exportSettings: draft,
+            });
+            transferMsg.textContent = `Settings exported to ${dest}`;
+          } catch (err) {
+            await showMessageDialog("Export Settings", String(err));
+          }
+        });
+
+        contentEl.querySelector(".st-import")!.addEventListener("click", async () => {
+          const src = await openDialog({
+            title: "Import Settings",
+            multiple: false,
+            filters: [{ name: "JSON Files (*.json)", extensions: ["json"] }],
+          });
+          if (typeof src !== "string" || !src) return;
+          try {
+            const imported = await invoke<AppSettings>("cmd_import_settings", {
+              path: src,
+            });
+            // Preserve this computer's local Master Password configuration
+            const localMasterEnabled = draft.master_password_enabled;
+            const localMasterVerifier = draft.master_password_verifier;
+            const localAutoMaster = draft.auto_encrypt_with_master;
+
+            for (const key of Object.keys(draft)) {
+              delete draft[key];
+            }
+            Object.assign(draft, imported);
+            draft.master_password_enabled = localMasterEnabled;
+            draft.master_password_verifier = localMasterVerifier;
+            draft.auto_encrypt_with_master = localAutoMaster;
+
+            if (!draft.color_overrides || typeof draft.color_overrides !== "object") {
+              draft.color_overrides = {};
+            }
+            renderPage();
+            const msgEl = contentEl.querySelector(".st-transfer-msg") as HTMLDivElement | null;
+            if (msgEl) {
+              msgEl.textContent = `Settings imported from ${src} (local Master Password unchanged). Click OK to apply and save.`;
+            }
+          } catch (err) {
+            await showMessageDialog("Import Settings", String(err));
+          }
         });
       } else if (activePage === "print") {
         contentEl.innerHTML = `
@@ -444,6 +524,15 @@ export function showSettingsDialog(
             <div class="muted-line">When enabled, saving an unencrypted .txt file will convert and encrypt it as a .sifr file.</div>
           </div>
           <div class="settings-group">
+            <div class="settings-group-title">Working Folder</div>
+            <div class="form-row">
+              <label class="form-label" style="width:140px">Working folder:</label>
+              <input type="text" class="text-input fl-work-folder" placeholder="Optional default folder when saving new files" style="flex:1" />
+              <button type="button" class="btn btn-sm fl-work-browse">Browse...</button>
+            </div>
+            <div class="muted-line">Used as the default location in the Save dialog when saving a new file.</div>
+          </div>
+          <div class="settings-group">
             <div class="settings-group-title">Backup</div>
             <label class="cb-label">
               <input type="checkbox" class="fl-backup-on" />
@@ -474,6 +563,25 @@ export function showSettingsDialog(
         enfCb.checked = Boolean(draft.enforce_encryption);
         enfCb.addEventListener("change", () => {
           draft.enforce_encryption = enfCb.checked;
+        });
+
+        const workFolder = contentEl.querySelector(".fl-work-folder") as HTMLInputElement;
+        const workBrowse = contentEl.querySelector(".fl-work-browse") as HTMLButtonElement;
+        workFolder.value = draft.working_folder || "";
+        workFolder.addEventListener("input", () => {
+          draft.working_folder = workFolder.value;
+        });
+        workBrowse.addEventListener("click", async () => {
+          const picked = await openDialog({
+            directory: true,
+            multiple: false,
+            defaultPath: workFolder.value.trim() || undefined,
+            title: "Select Working Folder",
+          });
+          if (typeof picked === "string" && picked) {
+            draft.working_folder = picked;
+            workFolder.value = picked;
+          }
         });
 
         const bkCb = contentEl.querySelector(".fl-backup-on") as HTMLInputElement;
