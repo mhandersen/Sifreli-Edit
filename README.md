@@ -9,17 +9,20 @@ A fast, offline, encrypted Windows desktop text editor built with **Rust + Tauri
 ---
 
 ## Security & Encryption
-- **Authenticated Encryption:** AES-256-GCM (random 96-bit nonce per save)
+- **Authenticated Encryption:** AES-256-GCM (random 96-bit nonce per save) for both document text and optional per-file metadata (File Info & Archive metadata).
 - **Key Derivation:** Argon2id (`64 MiB` memory, `3` iterations, `4` lanes, random 128-bit salt per save)
 - **In-Memory Protection:** Master Password and per-tab passwords are held strictly in Rust `Zeroizing<String>` memory (never stored in JavaScript) and wiped immediately on lock.
 - **100% Offline:** Zero network permissions, zero telemetry, zero cloud sync.
 
 ## Key Features
-- Multi-tab editing with drag-and-drop, unsaved-changes protection, startup session reload, and searchable Recent Files (with *Remove missing*).
-- Master Password with optional automatic encrypt/decrypt, Lock Editor (`Ctrl+Alt+L`), idle Auto-Lock timer, and optional Matrix digital rain lock screen.
-- Multi-line / column editing (`Alt + Left Drag`), Case Conversion, Insert (Date/Time/Filename/Filepath), and Character Count.
-- Non-modal Find & Replace (including *Replace in All Open Files*), resizable Find in Files (Open Documents + recursive folder search across `.txt` and Master-Password `.sifr` files), Go to Line, and line Markers with Marker List.
-- Dark & Bright themes with per-theme Color customization across 8 editor areas, Block Cursor (custom color + transparency), Ruler, Cursor Indicator, 6 Editor Font presets, per-tab or global zoom, customizable Toolbar, Window Manager, and Print support (headers, footers, margins, line numbers).
+- **Multi-Tab Editing & Context Menus:** Drag-and-drop tabs, unsaved-changes protection, startup session reload, searchable Recent Files (with *Remove missing*), default **Working Folder** for new files, and custom themed right-click context menus on tabs and inside the editor.
+- **Master Password & Lock Screen:** Optional automatic encrypt/decrypt, Lock Editor (`Ctrl+Alt+L`), idle Auto-Lock timer, and optional Matrix digital rain lock screen.
+- **Encrypted File Info Metadata:** Store **Author**, **Description**, and **Tags** encrypted inside each `.sifr` file (**File → File Info...** or toolbar icon), with a configurable **Default author** in Settings.
+- **Archive & Unarchive:** Archive finished files to a dedicated **Archive folder** (Move or Copy mode, with confirmation and overwrite/abort warnings), browse via **View Archived Files** (sortable by File Name, Author, Archive Date, Size), open archived files in dimmed **read-only** tabs, **Search Archive** across text and metadata, and **Unarchive** files back to their original location.
+- **Backup on Save:** Optional automatic encrypted backup on every save to a configurable folder with an optional filename suffix (e.g. `-backup`) for external/cloud folder version history.
+- **Editing & Generation Tools:** Multi-line / column editing (`Alt + Left Drag`), Case Conversion, **Generate Password** (cryptographically random with presets, entropy meter, custom symbols, and ambiguous-character exclusion), Insert (**Date**, **Date Long**, **Time**, **Time Long**, **Full Date / Time**, **Filename**, **Filepath**, **GUID**), and Character Count.
+- **Search & Navigation:** Non-modal Find & Replace (including *Replace in All Open Files*), resizable Find in Files (Open Documents + recursive folder search across `.txt` and Master-Password `.sifr` files, including File Info metadata), Go to Line, and line Markers with Marker List.
+- **Skins, Customization & Transfer:** **Dark**, **Medium**, and **Bright** skins with 3 skin-tuned toolbar icon colors (plus single-color override), per-theme Color customization across 8 editor areas, Block Cursor (custom color + transparency), Ruler, Cursor Indicator, 6 Editor Font presets, per-tab or global zoom, **Window → Always on Top**, Window Manager, Print support (headers, footers, margins, line numbers), and **Export / Import Settings** (excluding Master Password hashes/salts).
 
 ## Development
 
