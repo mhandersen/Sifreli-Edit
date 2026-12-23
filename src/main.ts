@@ -74,6 +74,7 @@ class SifreliApp {
   private isClosingConfirmed = false;
   private suppressingDirty = false;
   private openMenuId: string | null = null;
+  private activeContextMenu: HTMLDivElement | null = null;
 
   // Phase 3 Search state & panels
   private lastSearchQuery = "";
@@ -165,6 +166,24 @@ class SifreliApp {
     window.addEventListener("resize", () => this.updateRulerAndIndicator());
     this.setupWheelZoom();
     this.setupAutoLockTimer();
+
+    // Suppress default browser context menu on app chrome (keep normal menu inside editor/inputs)
+    for (const chromeEl of [
+      this.menubarEl,
+      this.toolbarEl,
+      this.tabbarEl,
+      this.rulerBarEl,
+      document.getElementById("statusbar"),
+    ]) {
+      chromeEl?.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+      });
+    }
+    this.editorHostEl.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.showEditorContextMenu(e.clientX, e.clientY);
+    });
 
     this.findReplacePanel = new FindReplacePanel({
       getTabCount: () => this.tabs.length,
@@ -369,6 +388,11 @@ class SifreliApp {
       btn.appendChild(label);
       btn.appendChild(closeBtn);
       btn.addEventListener("click", () => this.activateTab(tab.id));
+      btn.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.showTabContextMenu(tab, e.clientX, e.clientY);
+      });
       btn.addEventListener("auxclick", (e) => {
         if (e.button === 1) {
           e.preventDefault();
@@ -377,6 +401,177 @@ class SifreliApp {
       });
       this.tabbarEl.appendChild(btn);
     }
+  }
+
+  private closeContextMenu(): void {
+    if (this.activeContextMenu) {
+      this.activeContextMenu.remove();
+      this.activeContextMenu = null;
+    }
+  }
+
+  private showTabContextMenu(tab: TabDoc, x: number, y: number): void {
+    this.closeAllMenus();
+    this.closeContextMenu();
+
+    const isArch = this.isArchivedTab(tab);
+    const menu = document.createElement("div");
+    menu.className = "context-menu";
+
+    const addItem = (
+      label: string,
+      onClick: () => void,
+      disabled = false
+    ) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "menu-item";
+      b.disabled = disabled;
+      b.textContent = label;
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.closeContextMenu();
+        onClick();
+      });
+      menu.appendChild(b);
+    };
+    const addSep = () => {
+      const s = document.createElement("div");
+      s.className = "menu-sep";
+      menu.appendChild(s);
+    };
+
+    addItem(
+      "Save",
+      () => void this.saveTab(tab, false),
+      isArch
+    );
+    addItem("Save As...", () => void this.saveTab(tab, true));
+    addSep();
+    addItem("File Info...", () => {
+      this.activateTab(tab.id);
+      void this.openFileInfo();
+    });
+    if (isArch) {
+      addItem("Unarchive File", () => {
+        this.activateTab(tab.id);
+        void this.unarchiveActiveTab();
+      });
+    } else {
+      addItem("Archive File", () => {
+        this.activateTab(tab.id);
+        void this.archiveActiveFile();
+      });
+    }
+    addItem(
+      "Copy File Path",
+      async () => {
+        if (!tab.filePath) return;
+        try {
+          await navigator.clipboard.writeText(tab.filePath);
+          this.toast.show("File path copied to clipboard.", "info", 2200);
+        } catch {
+          // ignore
+        }
+      },
+      !tab.filePath
+    );
+    addSep();
+    addItem("Close", () => void this.closeTab(tab.id));
+    addItem(
+      "Close Others",
+      () => void this.closeOtherTabs(tab.id),
+      this.tabs.length <= 1
+    );
+    addItem("Close All", () => void this.closeAllTabs());
+
+    document.body.appendChild(menu);
+    this.activeContextMenu = menu;
+
+    // Clamp menu inside viewport
+    const rect = menu.getBoundingClientRect();
+    const left = Math.min(x, Math.max(4, window.innerWidth - rect.width - 6));
+    const top = Math.min(y, Math.max(4, window.innerHeight - rect.height - 6));
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+  }
+
+  private showEditorContextMenu(x: number, y: number): void {
+    this.closeAllMenus();
+    this.closeContextMenu();
+
+    const readOnly = this.editor.isReadOnly();
+    const hasSelection = this.editor.getSelectedText().length > 0;
+    const menu = document.createElement("div");
+    menu.className = "context-menu";
+
+    const addItem = (
+      label: string,
+      shortcut: string,
+      onClick: () => void,
+      disabled = false
+    ) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "menu-item";
+      b.disabled = disabled;
+      b.innerHTML = `<span>${label}</span><span class="menu-shortcut">${shortcut}</span>`;
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.closeContextMenu();
+        onClick();
+      });
+      menu.appendChild(b);
+    };
+    const addSep = () => {
+      const s = document.createElement("div");
+      s.className = "menu-sep";
+      menu.appendChild(s);
+    };
+
+    addItem("Undo", "Ctrl+Z", () => this.editor.undo(), readOnly);
+    addItem("Redo", "Ctrl+Y", () => this.editor.redo(), readOnly);
+    addSep();
+    addItem("Cut", "Ctrl+X", () => void this.editor.cut(), readOnly || !hasSelection);
+    addItem("Copy", "Ctrl+C", () => void this.editor.copy(), !hasSelection);
+    addItem("Paste", "Ctrl+V", () => void this.editor.paste(), readOnly);
+    addItem("Select All", "Ctrl+A", () => this.editor.selectAll());
+    addSep();
+    addItem("Find...", "Ctrl+F", () => this.showFindDialog(false));
+    addItem("Replace...", "Ctrl+H", () => this.showFindDialog(true), readOnly);
+    addItem("Toggle Marker", "F9", () => this.editor.toggleMarker());
+    addSep();
+    addItem(
+      "Generate Password...",
+      "",
+      () => void this.openGeneratePassword(),
+      readOnly
+    );
+    addItem("Insert GUID", "", () => void this.insertToken("guid"), readOnly);
+    addItem(
+      "Insert Full Date / Time",
+      "",
+      () => void this.insertToken("date_time_full"),
+      readOnly
+    );
+
+    document.body.appendChild(menu);
+    this.activeContextMenu = menu;
+
+    const rect = menu.getBoundingClientRect();
+    const left = Math.min(x, Math.max(4, window.innerWidth - rect.width - 6));
+    const top = Math.min(y, Math.max(4, window.innerHeight - rect.height - 6));
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+  }
+
+  private async closeOtherTabs(keepTabId: string): Promise<void> {
+    const toClose = this.tabs.filter((t) => t.id !== keepTabId);
+    for (const t of toClose) {
+      const ok = await this.closeTab(t.id);
+      if (!ok) return;
+    }
+    this.activateTab(keepTabId);
   }
 
   private async updateWindowTitle(): Promise<void> {
@@ -930,6 +1125,7 @@ class SifreliApp {
 
   private closeAllMenus(): void {
     this.openMenuId = null;
+    this.closeContextMenu();
     this.menubarEl
       .querySelectorAll(".menu-top.open")
       .forEach((el) => el.classList.remove("open"));
@@ -1229,6 +1425,9 @@ class SifreliApp {
         addMenuItem(sub, "Time Long", "", () =>
           void this.insertToken("time_long")
         );
+        addMenuItem(sub, "Full Date / Time", "", () =>
+          void this.insertToken("date_time_full")
+        );
         addMenuSep(sub);
         addMenuItem(sub, "Filename", "", () =>
           void this.insertToken("filename")
@@ -1456,6 +1655,12 @@ class SifreliApp {
     });
 
     document.addEventListener("click", () => this.closeAllMenus());
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && (this.openMenuId || this.activeContextMenu)) {
+        e.preventDefault();
+        this.closeAllMenus();
+      }
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -1468,6 +1673,7 @@ class SifreliApp {
       | "date_long"
       | "time"
       | "time_long"
+      | "date_time_full"
       | "filename"
       | "filepath"
       | "guid"

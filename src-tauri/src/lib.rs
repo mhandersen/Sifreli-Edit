@@ -469,6 +469,7 @@ fn cmd_format_now(kind: String) -> String {
         "date_long" => now.format("%A, %d %B %Y").to_string(),
         "time" => now.format("%H:%M").to_string(),
         "time_long" => now.format("%H:%M:%S").to_string(),
+        "date_time_full" => now.format("%A, %d %B %Y %H:%M:%S").to_string(),
         _ => String::new(),
     }
 }
