@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   THEMES,
+  THEME_DESCRIPTIONS,
   THEME_LABELS,
   normalizeThemeId,
   sanitizeHexColor,
@@ -299,7 +300,20 @@ export function showSettingsDialog(
                 <option value="dark">Dark</option>
                 <option value="medium">Medium</option>
                 <option value="bright">Bright</option>
+                <option value="soft_bright">Soft Bright</option>
+                <option value="midnight">Midnight</option>
+                <option value="sepia">Sepia</option>
+                <option value="nord">Nord</option>
+                <option value="forest">Forest</option>
+                <option value="deep_teal">Deep Teal</option>
+                <option value="warm_plum">Warm Plum</option>
+                <option value="high_contrast_dark">Dark High Contrast</option>
+                <option value="high_contrast_light">Light High Contrast</option>
               </select>
+            </div>
+            <div class="form-row" style="margin-top:-2px;margin-bottom:2px">
+              <span class="form-label" style="width:140px"></span>
+              <div class="muted-line vs-theme-desc" style="flex:1;line-height:1.35"></div>
             </div>
             <div class="form-row">
               <label class="form-label" style="width:140px">Scrollbar width (px):</label>
@@ -344,9 +358,15 @@ export function showSettingsDialog(
         `;
 
         const themeSel = contentEl.querySelector(".vs-theme") as HTMLSelectElement;
+        const themeDesc = contentEl.querySelector(".vs-theme-desc") as HTMLDivElement;
+        const syncThemeDesc = () => {
+          themeDesc.textContent = THEME_DESCRIPTIONS[currentThemeId()] ?? "";
+        };
         themeSel.value = currentThemeId();
+        syncThemeDesc();
         themeSel.addEventListener("change", () => {
           draft.theme = themeSel.value;
+          syncThemeDesc();
           if (!draft.toolbar_icon_color) {
             tbColor.value = THEMES[currentThemeId()]?.text ?? "#E6EAF0";
           }

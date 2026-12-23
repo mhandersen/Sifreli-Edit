@@ -12,7 +12,20 @@ export interface MasterVerifier {
 export interface AppSettings {
   language: string;
   default_author: string;
-  theme: "dark" | "medium" | "bright" | string;
+  theme:
+    | "dark"
+    | "medium"
+    | "bright"
+    | "soft_bright"
+    | "midnight"
+    | "sepia"
+    | "nord"
+    | "forest"
+    | "deep_teal"
+    | "warm_plum"
+    | "high_contrast_dark"
+    | "high_contrast_light"
+    | string;
   color_overrides: Record<string, Record<string, string>>;
   show_toolbar: boolean;
   toolbar_icon_color: string;
