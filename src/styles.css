@@ -884,6 +884,18 @@ input[type="number"]:focus {
   padding: 0;
 }
 
+.toolbar-btn-c1 {
+  color: var(--toolbar-icon-color-1, var(--toolbar-icon-color, var(--text)));
+}
+
+.toolbar-btn-c2 {
+  color: var(--toolbar-icon-color-2, var(--toolbar-icon-color, var(--text)));
+}
+
+.toolbar-btn-c3 {
+  color: var(--toolbar-icon-color-3, var(--toolbar-icon-color, var(--text)));
+}
+
 .toolbar-btn svg {
   width: 16px;
   height: 16px;

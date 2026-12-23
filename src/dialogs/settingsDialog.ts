@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { THEMES, type ThemePalette } from "../themes";
+import { THEMES, THEME_LABELS, normalizeThemeId, type ThemePalette } from "../themes";
 import type { AppSettings, MasterVerifier } from "../types";
 import { showPasswordDialog } from "./passwordDialog";
 
@@ -82,8 +82,7 @@ export function showSettingsDialog(
     );
     const contentEl = dlg.querySelector(".settings-content") as HTMLDivElement;
 
-    const currentThemeId = (): string =>
-      draft.theme === "bright" ? "bright" : "dark";
+    const currentThemeId = (): string => normalizeThemeId(draft.theme);
 
     const getThemeOverrides = (): Record<string, string> => {
       const tid = currentThemeId();
@@ -210,6 +209,7 @@ export function showSettingsDialog(
               <label class="form-label" style="width:140px">Skin / Theme:</label>
               <select class="select-input vs-theme">
                 <option value="dark">Dark</option>
+                <option value="medium">Medium</option>
                 <option value="bright">Bright</option>
               </select>
             </div>
@@ -243,11 +243,14 @@ export function showSettingsDialog(
               <input type="checkbox" class="vs-showtb" />
               Show Toolbar
             </label>
-            <div class="form-row" style="margin-top:6px">
-              <label class="form-label" style="width:140px">Toolbar icons color:</label>
+            <label class="cb-label" style="margin-top:6px">
+              <input type="checkbox" class="vs-tboverride" />
+              Override toolbar icon colors
+            </label>
+            <div class="form-row vs-tb-opts" style="margin-top:4px">
+              <label class="form-label" style="width:140px">Icon override color:</label>
               <input type="color" class="color-picker vs-tbcolor" />
               <span class="muted-line vs-tbhex"></span>
-              <button type="button" class="btn btn-sm vs-tbdef">Default</button>
             </div>
           </div>
         `;
@@ -256,6 +259,9 @@ export function showSettingsDialog(
         themeSel.value = currentThemeId();
         themeSel.addEventListener("change", () => {
           draft.theme = themeSel.value;
+          if (!draft.toolbar_icon_color) {
+            tbColor.value = THEMES[currentThemeId()]?.text ?? "#E6EAF0";
+          }
         });
 
         const sbwEl = contentEl.querySelector(".vs-sbw") as HTMLInputElement;
@@ -296,28 +302,42 @@ export function showSettingsDialog(
         });
 
         const tbCb = contentEl.querySelector(".vs-showtb") as HTMLInputElement;
+        const tbOverrideCb = contentEl.querySelector(".vs-tboverride") as HTMLInputElement;
+        const tbOpts = contentEl.querySelector(".vs-tb-opts") as HTMLDivElement;
         const tbColor = contentEl.querySelector(".vs-tbcolor") as HTMLInputElement;
         const tbHex = contentEl.querySelector(".vs-tbhex") as HTMLSpanElement;
-        const tbDef = contentEl.querySelector(".vs-tbdef") as HTMLButtonElement;
 
         tbCb.checked = draft.show_toolbar !== false;
-        const defaultTb = THEMES[currentThemeId()]?.text ?? "#E6EAF0";
-        tbColor.value = draft.toolbar_icon_color || defaultTb;
-        tbHex.textContent = draft.toolbar_icon_color
-          ? draft.toolbar_icon_color.toUpperCase()
-          : "(Theme default)";
+        const syncTbOverrideUi = () => {
+          const hasOverride = Boolean((draft.toolbar_icon_color || "").trim());
+          tbOverrideCb.checked = hasOverride;
+          tbColor.disabled = !hasOverride;
+          tbOpts.style.opacity = hasOverride ? "1" : "0.5";
+          if (hasOverride) {
+            tbColor.value = draft.toolbar_icon_color;
+            tbHex.textContent = draft.toolbar_icon_color.toUpperCase();
+          } else {
+            tbColor.value = THEMES[currentThemeId()]?.text ?? "#E6EAF0";
+            tbHex.textContent = "(Using skin colors)";
+          }
+        };
+        syncTbOverrideUi();
 
         tbCb.addEventListener("change", () => {
           draft.show_toolbar = tbCb.checked;
         });
+        tbOverrideCb.addEventListener("change", () => {
+          if (tbOverrideCb.checked) {
+            draft.toolbar_icon_color = tbColor.value.toUpperCase();
+          } else {
+            draft.toolbar_icon_color = "";
+          }
+          syncTbOverrideUi();
+        });
         tbColor.addEventListener("input", () => {
           draft.toolbar_icon_color = tbColor.value.toUpperCase();
+          tbOverrideCb.checked = true;
           tbHex.textContent = draft.toolbar_icon_color;
-        });
-        tbDef.addEventListener("click", () => {
-          draft.toolbar_icon_color = "";
-          tbColor.value = THEMES[currentThemeId()]?.text ?? "#E6EAF0";
-          tbHex.textContent = "(Theme default)";
         });
       } else if (activePage === "colors") {
         const tid = currentThemeId();
@@ -325,7 +345,7 @@ export function showSettingsDialog(
         const overrides = getThemeOverrides();
 
         contentEl.innerHTML = `
-          <div class="muted-line">Customizing colors for <strong>${tid === "bright" ? "Bright" : "Dark"}</strong> theme:</div>
+          <div class="muted-line">Customizing colors for <strong>${THEME_LABELS[tid] ?? "Dark"}</strong> theme:</div>
           <div style="display:flex;gap:14px;flex:1;min-height:0">
             <div class="compact-list col-area-list" style="width:190px;flex:none;height:260px"></div>
             <div class="col-editor" style="flex:1;display:flex;flex-direction:column;gap:12px"></div>

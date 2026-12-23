@@ -20,6 +20,9 @@ export interface ThemePalette {
   marker_fg: string;
   marker_bg: string;
   multi_caret_fg: string;
+  toolbar_icon_1: string;
+  toolbar_icon_2: string;
+  toolbar_icon_3: string;
   current_line: string;
   selection_bg: string;
   selection_fg: string;
@@ -33,6 +36,12 @@ export interface ThemePalette {
   toast_ok_fg: string;
   toast_ok_border: string;
 }
+
+export const THEME_LABELS: Record<string, string> = {
+  dark: "Dark",
+  medium: "Medium",
+  bright: "Bright",
+};
 
 export const THEMES: Record<string, ThemePalette> = {
   bright: {
@@ -55,6 +64,9 @@ export const THEMES: Record<string, ThemePalette> = {
     marker_fg: "#22C55E",
     marker_bg: "#0F172A",
     multi_caret_fg: "#2563EB",
+    toolbar_icon_1: "#2563EB",
+    toolbar_icon_2: "#0F766E",
+    toolbar_icon_3: "#B45309",
     current_line: "#F0F5FF",
     selection_bg: "#BFDBFE",
     selection_fg: "#1E2430",
@@ -66,6 +78,42 @@ export const THEMES: Record<string, ThemePalette> = {
     toast_warn_border: "#F59E0B",
     toast_ok_bg: "#ECFDF5",
     toast_ok_fg: "#065F46",
+    toast_ok_border: "#10B981",
+  },
+  medium: {
+    bg: "#363D49",
+    surface: "#404856",
+    surface_alt: "#4B5464",
+    border: "#5A6578",
+    text: "#F1F4F9",
+    text_muted: "#BCC5D4",
+    accent: "#4C8DF6",
+    accent_hover: "#6BA3FA",
+    accent_text: "#FFFFFF",
+    editor_bg: "#444D5C",
+    editor_fg: "#F3F6FA",
+    gutter_bg: "#3B4350",
+    gutter_fg: "#A2AEBF",
+    ruler_bg: "#3B4350",
+    ruler_fg: "#A2AEBF",
+    cursor_indicator_fg: "#F3F6FA",
+    marker_fg: "#22C55E",
+    marker_bg: "#1E293B",
+    multi_caret_fg: "#60A5FA",
+    toolbar_icon_1: "#7DD3FC",
+    toolbar_icon_2: "#5EEAD4",
+    toolbar_icon_3: "#FCD34D",
+    current_line: "#4E5869",
+    selection_bg: "#2F5E9E",
+    selection_fg: "#FFFFFF",
+    toast_info_bg: "#363F4D",
+    toast_info_fg: "#F8FAFC",
+    toast_info_border: "#64748B",
+    toast_warn_bg: "#523B1B",
+    toast_warn_fg: "#FEF08A",
+    toast_warn_border: "#EAB308",
+    toast_ok_bg: "#194738",
+    toast_ok_fg: "#A7F3D0",
     toast_ok_border: "#10B981",
   },
   dark: {
@@ -88,6 +136,9 @@ export const THEMES: Record<string, ThemePalette> = {
     marker_fg: "#22C55E",
     marker_bg: "#0F172A",
     multi_caret_fg: "#3B82F6",
+    toolbar_icon_1: "#60A5FA",
+    toolbar_icon_2: "#34D399",
+    toolbar_icon_3: "#FBBF24",
     current_line: "#262B34",
     selection_bg: "#2B4C7E",
     selection_fg: "#FFFFFF",
@@ -119,8 +170,12 @@ export function resolveTheme(
   return merged;
 }
 
+export function normalizeThemeId(themeId?: string): string {
+  return themeId && themeId in THEMES ? themeId : "dark";
+}
+
 export function applyThemeToDocument(settings: AppSettings): ThemePalette {
-  const themeId = settings.theme === "bright" ? "bright" : "dark";
+  const themeId = normalizeThemeId(settings.theme);
   const overrides = settings.color_overrides?.[themeId];
   const palette = resolveTheme(themeId, overrides);
   const root = document.documentElement;
@@ -132,10 +187,22 @@ export function applyThemeToDocument(settings: AppSettings): ThemePalette {
   const sbW = Math.max(6, Math.min(32, Number(settings.scrollbar_width) || 11));
   root.style.setProperty("--scrollbar-w", `${sbW}px`);
 
-  // Marker dot color & toolbar icon color
+  // Marker dot color & toolbar icon colors (3 per skin, or single user override)
   root.style.setProperty("--marker-color", palette.marker_fg);
-  const tbColor = (settings.toolbar_icon_color || "").trim();
-  root.style.setProperty("--toolbar-icon-color", tbColor || palette.text);
+  const tbOverride = (settings.toolbar_icon_color || "").trim();
+  root.style.setProperty("--toolbar-icon-color", tbOverride || palette.text);
+  root.style.setProperty(
+    "--toolbar-icon-color-1",
+    tbOverride || palette.toolbar_icon_1
+  );
+  root.style.setProperty(
+    "--toolbar-icon-color-2",
+    tbOverride || palette.toolbar_icon_2
+  );
+  root.style.setProperty(
+    "--toolbar-icon-color-3",
+    tbOverride || palette.toolbar_icon_3
+  );
 
   // Block cursor color & transparency (1 = 0% transparent -> alpha 1.0, 5 = 50% -> alpha 0.5)
   const step = Math.max(1, Math.min(5, Number(settings.block_cursor_transparency) || 1));

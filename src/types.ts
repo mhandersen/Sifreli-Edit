@@ -11,7 +11,7 @@ export interface MasterVerifier {
 
 export interface AppSettings {
   language: string;
-  theme: "dark" | "bright" | string;
+  theme: "dark" | "medium" | "bright" | string;
   color_overrides: Record<string, Record<string, string>>;
   show_toolbar: boolean;
   toolbar_icon_color: string;

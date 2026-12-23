@@ -19,6 +19,7 @@ interface ToolbarItem {
   id?: string;
   title?: string;
   svg?: string;
+  colorGroup?: 1 | 2 | 3;
   onClick?: () => void;
   sep?: boolean;
 }
@@ -47,24 +48,24 @@ export class AppToolbar {
   constructor(container: HTMLElement, actions: ToolbarActions) {
     this.el = container;
     const items: ToolbarItem[] = [
-      { id: "new", title: "New (Ctrl+N)", svg: SVG.newDoc, onClick: actions.onNew },
-      { id: "open", title: "Open... (Ctrl+O)", svg: SVG.open, onClick: actions.onOpen },
-      { id: "save", title: "Save (Ctrl+S)", svg: SVG.save, onClick: actions.onSave },
-      { id: "saveAll", title: "Save All (Ctrl+Alt+S)", svg: SVG.saveAll, onClick: actions.onSaveAll },
-      { id: "print", title: "Print... (Ctrl+P)", svg: SVG.print, onClick: actions.onPrint },
+      { id: "new", title: "New (Ctrl+N)", svg: SVG.newDoc, colorGroup: 1, onClick: actions.onNew },
+      { id: "open", title: "Open... (Ctrl+O)", svg: SVG.open, colorGroup: 1, onClick: actions.onOpen },
+      { id: "save", title: "Save (Ctrl+S)", svg: SVG.save, colorGroup: 1, onClick: actions.onSave },
+      { id: "saveAll", title: "Save All (Ctrl+Alt+S)", svg: SVG.saveAll, colorGroup: 1, onClick: actions.onSaveAll },
+      { id: "print", title: "Print... (Ctrl+P)", svg: SVG.print, colorGroup: 1, onClick: actions.onPrint },
       { sep: true },
-      { id: "cut", title: "Cut (Ctrl+X)", svg: SVG.cut, onClick: actions.onCut },
-      { id: "copy", title: "Copy (Ctrl+C)", svg: SVG.copy, onClick: actions.onCopy },
-      { id: "paste", title: "Paste (Ctrl+V)", svg: SVG.paste, onClick: actions.onPaste },
+      { id: "cut", title: "Cut (Ctrl+X)", svg: SVG.cut, colorGroup: 2, onClick: actions.onCut },
+      { id: "copy", title: "Copy (Ctrl+C)", svg: SVG.copy, colorGroup: 2, onClick: actions.onCopy },
+      { id: "paste", title: "Paste (Ctrl+V)", svg: SVG.paste, colorGroup: 2, onClick: actions.onPaste },
       { sep: true },
-      { id: "undo", title: "Undo (Ctrl+Z)", svg: SVG.undo, onClick: actions.onUndo },
-      { id: "redo", title: "Redo (Ctrl+Y)", svg: SVG.redo, onClick: actions.onRedo },
+      { id: "undo", title: "Undo (Ctrl+Z)", svg: SVG.undo, colorGroup: 2, onClick: actions.onUndo },
+      { id: "redo", title: "Redo (Ctrl+Y)", svg: SVG.redo, colorGroup: 2, onClick: actions.onRedo },
       { sep: true },
-      { id: "find", title: "Find... (Ctrl+F)", svg: SVG.find, onClick: actions.onFind },
-      { id: "replace", title: "Replace... (Ctrl+H)", svg: SVG.replace, onClick: actions.onReplace },
+      { id: "find", title: "Find... (Ctrl+F)", svg: SVG.find, colorGroup: 3, onClick: actions.onFind },
+      { id: "replace", title: "Replace... (Ctrl+H)", svg: SVG.replace, colorGroup: 3, onClick: actions.onReplace },
       { sep: true },
-      { id: "settings", title: "Settings... (Ctrl+,)", svg: SVG.settings, onClick: actions.onSettings },
-      { id: "lock", title: "Lock Editor (Ctrl+Alt+L)", svg: SVG.lock, onClick: actions.onLock },
+      { id: "settings", title: "Settings... (Ctrl+,)", svg: SVG.settings, colorGroup: 3, onClick: actions.onSettings },
+      { id: "lock", title: "Lock Editor (Ctrl+Alt+L)", svg: SVG.lock, colorGroup: 3, onClick: actions.onLock },
     ];
 
     this.el.innerHTML = "";
@@ -77,7 +78,9 @@ export class AppToolbar {
       }
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "toolbar-btn";
+      btn.className = item.colorGroup
+        ? `toolbar-btn toolbar-btn-c${item.colorGroup}`
+        : "toolbar-btn";
       btn.title = item.title ?? "";
       btn.innerHTML = item.svg ?? "";
       btn.addEventListener("click", () => item.onClick?.());
