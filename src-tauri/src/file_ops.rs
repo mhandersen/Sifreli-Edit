@@ -248,11 +248,14 @@ pub fn save_file_blocking(
     password: Option<&str>,
     backup: Option<&BackupOptions>,
     metadata: Option<&FileMetadata>,
+    kdf_preset: Option<&str>,
 ) -> Result<SaveFileResponse, String> {
     let path = Path::new(path_str);
     let bytes: Vec<u8> = if encrypted {
         let pw = password.ok_or_else(|| "Missing encryption password.".to_string())?;
-        crypto::encrypt_file(content, metadata, pw).map_err(|e| e.to_string())?
+        let kdf = crypto::kdf_params_for_preset(kdf_preset);
+        crypto::encrypt_file_with_params(content, metadata, pw, kdf)
+            .map_err(|e| e.to_string())?
     } else {
         content.as_bytes().to_vec()
     };
@@ -287,6 +290,7 @@ pub fn archive_file_blocking(
     archive_folder: &str,
     move_file: bool,
     overwrite: bool,
+    kdf_preset: Option<&str>,
 ) -> Result<ArchiveFileResponse, String> {
     let folder_trimmed = archive_folder.trim();
     if folder_trimmed.is_empty() {
@@ -331,7 +335,9 @@ pub fn archive_file_blocking(
 
     let bytes: Vec<u8> = if encrypted {
         let pw = password.ok_or_else(|| "Missing encryption password.".to_string())?;
-        crypto::encrypt_file(content, Some(&archived_meta), pw).map_err(|e| e.to_string())?
+        let kdf = crypto::kdf_params_for_preset(kdf_preset);
+        crypto::encrypt_file_with_params(content, Some(&archived_meta), pw, kdf)
+            .map_err(|e| e.to_string())?
     } else {
         content.as_bytes().to_vec()
     };
@@ -568,8 +574,16 @@ mod tests {
         // 1. Plaintext round-trip
         let txt_path = dir.join("note.txt");
         let txt_str = txt_path.to_str().unwrap();
-        let save_res =
-            save_file_blocking(txt_str, "Hello plain text", false, None, None, None).unwrap();
+        let save_res = save_file_blocking(
+            txt_str,
+            "Hello plain text",
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(save_res.mtime > 0);
         assert!(save_res.backup_error.is_none());
         match open_file_blocking(txt_str, None, Some("master")) {
@@ -594,6 +608,7 @@ mod tests {
             "Top secret æøå",
             true,
             Some("master-pw"),
+            None,
             None,
             None,
         )
@@ -658,8 +673,16 @@ mod tests {
         };
 
         // First save creates backup dir and writes hejsa-backup.sifr
-        let r1 = save_file_blocking(src_str, "Version 1", true, Some("pw123"), Some(&bk), None)
-            .unwrap();
+        let r1 = save_file_blocking(
+            src_str,
+            "Version 1",
+            true,
+            Some("pw123"),
+            Some(&bk),
+            None,
+            None,
+        )
+        .unwrap();
         assert!(r1.backup_error.is_none());
         let expected_bk = backup_dir.join("hejsa-backup.sifr");
         assert!(expected_bk.is_file());
@@ -677,8 +700,16 @@ mod tests {
         }
 
         // Second save overwrites hejsa-backup.sifr with Version 2
-        let r2 = save_file_blocking(src_str, "Version 2", true, Some("pw123"), Some(&bk), None)
-            .unwrap();
+        let r2 = save_file_blocking(
+            src_str,
+            "Version 2",
+            true,
+            Some("pw123"),
+            Some(&bk),
+            None,
+            None,
+        )
+        .unwrap();
         assert!(r2.backup_error.is_none());
         match open_file_blocking(expected_bk.to_str().unwrap(), Some("pw123"), None) {
             OpenFileResponse::Ok { content, .. } => assert_eq!(content, "Version 2"),
@@ -698,6 +729,7 @@ mod tests {
             Some("pw123"),
             Some(&bk_empty),
             None,
+            None,
         )
         .unwrap();
         assert!(r3.backup_error.is_none());
@@ -715,6 +747,7 @@ mod tests {
             true,
             Some("pw123"),
             Some(&bk_missing),
+            None,
             None,
         )
         .unwrap();
@@ -740,8 +773,16 @@ mod tests {
             ..Default::default()
         };
 
-        save_file_blocking(src_str, "Initial text", true, Some("master-pw"), None, Some(&meta))
-            .unwrap();
+        save_file_blocking(
+            src_str,
+            "Initial text",
+            true,
+            Some("master-pw"),
+            None,
+            Some(&meta),
+            None,
+        )
+        .unwrap();
 
         // 1. Copy to archive (move_file = false) -> original stays on disk
         match archive_file_blocking(
@@ -753,6 +794,7 @@ mod tests {
             arch_dir.to_str().unwrap(),
             false,
             false,
+            None,
         )
         .unwrap()
         {
@@ -773,6 +815,7 @@ mod tests {
             arch_dir.to_str().unwrap(),
             true,
             false,
+            None,
         )
         .unwrap()
         {
@@ -792,6 +835,7 @@ mod tests {
             arch_dir.to_str().unwrap(),
             true,
             true,
+            None,
         )
         .unwrap()
         {

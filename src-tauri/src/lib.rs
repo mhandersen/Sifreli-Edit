@@ -272,6 +272,7 @@ async fn cmd_save_file(
     use_session_password: bool,
     backup: Option<BackupOptions>,
     metadata: Option<FileMetadata>,
+    kdf_preset: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<SaveFileResponse, String> {
     let resolved_pw: Option<Zeroizing<String>> = if !encrypted {
@@ -308,6 +309,7 @@ async fn cmd_save_file(
             resolved_pw.as_deref().map(|s| s.as_str()),
             backup.as_ref(),
             metadata.as_ref(),
+            kdf_preset.as_deref(),
         )
     })
     .await
@@ -339,6 +341,7 @@ async fn cmd_archive_file(
     archive_folder: String,
     move_file: bool,
     overwrite: bool,
+    kdf_preset: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<ArchiveFileResponse, String> {
     let resolved_pw: Option<Zeroizing<String>> = if !encrypted {
@@ -376,6 +379,7 @@ async fn cmd_archive_file(
             &archive_folder,
             move_file,
             overwrite,
+            kdf_preset.as_deref(),
         )
     })
     .await

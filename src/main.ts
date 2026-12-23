@@ -970,6 +970,7 @@ class SifreliApp {
           suffix: this.settings.backup_filename_suffix || "",
         },
         metadata: saveMeta,
+        kdfPreset: this.settings.kdf_preset || "standard",
       });
       tab.filePath = targetPath;
       tab.isEncrypted = saveEncrypted;
@@ -2261,6 +2262,7 @@ class SifreliApp {
         archiveFolder,
         moveFile,
         overwrite,
+        kdfPreset: this.settings.kdf_preset || "standard",
       });
 
     try {

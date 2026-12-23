@@ -23,6 +23,7 @@ export interface AppSettings {
   master_password_enabled: boolean;
   master_password_verifier: MasterVerifier | null;
   auto_encrypt_with_master: boolean;
+  kdf_preset: "standard" | "high" | "paranoid" | string;
   auto_lock_minutes: number;
   lock_screen_matrix_rain: boolean;
   enforce_encryption: boolean;

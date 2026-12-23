@@ -10,7 +10,7 @@ A fast, offline, encrypted Windows desktop text editor built with **Rust + Tauri
 
 ## Security & Encryption
 - **Authenticated Encryption:** AES-256-GCM (random 96-bit nonce per save) for both document text and optional per-file metadata (File Info & Archive metadata).
-- **Key Derivation:** Argon2id (`64 MiB` memory, `3` iterations, `4` lanes, random 128-bit salt per save)
+- **Key Derivation:** Argon2id with configurable strength presets under **Settings → Security** — **Standard** (`64 MiB`, `3` iterations, `4` lanes — default), **High** (`128 MiB`, `4` iterations), or **Paranoid** (`256 MiB`, `6` iterations), with a random 128-bit salt per save.
 - **In-Memory Protection:** Master Password and per-tab passwords are held strictly in Rust `Zeroizing<String>` memory (never stored in JavaScript) and wiped immediately on lock.
 - **100% Offline:** Zero network permissions, zero telemetry, zero cloud sync.
 

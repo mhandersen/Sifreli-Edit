@@ -703,6 +703,18 @@ export function showSettingsDialog(
             </label>
           </div>
           <div class="settings-group">
+            <div class="settings-group-title">Encryption Strength (Argon2id)</div>
+            <div class="form-row">
+              <label class="form-label" style="width:140px">Key derivation:</label>
+              <select class="select-input sec-kdf" style="flex:1">
+                <option value="standard">Standard (64 MiB, 3 iterations) — Recommended</option>
+                <option value="high">High (128 MiB, 4 iterations)</option>
+                <option value="paranoid">Paranoid (256 MiB, 6 iterations)</option>
+              </select>
+            </div>
+            <div class="muted-line sec-kdf-note"></div>
+          </div>
+          <div class="settings-group">
             <div class="settings-group-title">Lock Editor</div>
             <div class="form-row">
               <label class="form-label" style="width:190px">Auto-lock editor after (minutes):</label>
@@ -720,6 +732,8 @@ export function showSettingsDialog(
         const setPwBtn = contentEl.querySelector(".sec-setpw") as HTMLButtonElement;
         const statusEl = contentEl.querySelector(".sec-status") as HTMLSpanElement;
         const autoCb = contentEl.querySelector(".sec-auto") as HTMLInputElement;
+        const kdfSel = contentEl.querySelector(".sec-kdf") as HTMLSelectElement;
+        const kdfNote = contentEl.querySelector(".sec-kdf-note") as HTMLDivElement;
         const autoLockEl = contentEl.querySelector(".sec-autolock") as HTMLInputElement;
         const matrixCb = contentEl.querySelector(".sec-matrix") as HTMLInputElement;
 
@@ -781,6 +795,25 @@ export function showSettingsDialog(
 
         autoCb.addEventListener("change", () => {
           draft.auto_encrypt_with_master = autoCb.checked;
+        });
+
+        const kdfNotes: Record<string, string> = {
+          standard:
+            "Balanced speed and strong offline resistance (64 MiB, 3 iterations, 4 lanes). Best for folder and archive search.",
+          high:
+            "~2.5× higher brute-force cost (128 MiB, 4 iterations, 4 lanes). Slightly slower on save/open and folder searches.",
+          paranoid:
+            "Maximum offline resistance (256 MiB, 6 iterations, 4 lanes). Noticeably slower on save/open and folder/archive searches.",
+        };
+        const currentKdf =
+          draft.kdf_preset === "high" || draft.kdf_preset === "paranoid"
+            ? draft.kdf_preset
+            : "standard";
+        kdfSel.value = currentKdf;
+        kdfNote.textContent = kdfNotes[currentKdf];
+        kdfSel.addEventListener("change", () => {
+          draft.kdf_preset = kdfSel.value;
+          kdfNote.textContent = kdfNotes[kdfSel.value] ?? kdfNotes.standard;
         });
 
         autoLockEl.value = String(draft.auto_lock_minutes || 0);

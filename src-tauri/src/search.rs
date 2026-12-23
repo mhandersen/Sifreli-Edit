@@ -265,6 +265,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         let beta_meta = FileMetadata {
@@ -280,6 +281,7 @@ mod tests {
             Some("master-pw"),
             None,
             Some(&beta_meta),
+            None,
         )
         .unwrap();
         save_file_blocking(
@@ -287,6 +289,7 @@ mod tests {
             "Hidden secret token",
             true,
             Some("other-pw"),
+            None,
             None,
             None,
         )

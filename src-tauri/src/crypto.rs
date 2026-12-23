@@ -24,6 +24,39 @@ pub const SALT_SIZE: usize = 16;
 pub const NONCE_SIZE: usize = 12;
 pub const KEY_SIZE: usize = 32;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KdfParams {
+    pub memory_cost: u32,
+    pub iterations: u32,
+    pub lanes: u32,
+}
+
+impl Default for KdfParams {
+    fn default() -> Self {
+        Self {
+            memory_cost: ARGON2_MEMORY_COST,
+            iterations: ARGON2_ITERATIONS,
+            lanes: ARGON2_LANES,
+        }
+    }
+}
+
+pub fn kdf_params_for_preset(preset: Option<&str>) -> KdfParams {
+    match preset.unwrap_or("standard").to_ascii_lowercase().as_str() {
+        "high" => KdfParams {
+            memory_cost: 128 * 1024, // 128 MiB
+            iterations: 4,
+            lanes: 4,
+        },
+        "paranoid" => KdfParams {
+            memory_cost: 256 * 1024, // 256 MiB
+            iterations: 6,
+            lanes: 4,
+        },
+        _ => KdfParams::default(), // Standard: 64 MiB, 3 iterations, 4 lanes
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CryptoError {
     WrongPassword,
@@ -148,19 +181,22 @@ pub fn encrypt_file(
     metadata: Option<&FileMetadata>,
     password: &str,
 ) -> Result<Vec<u8>, CryptoError> {
+    encrypt_file_with_params(plaintext, metadata, password, KdfParams::default())
+}
+
+pub fn encrypt_file_with_params(
+    plaintext: &str,
+    metadata: Option<&FileMetadata>,
+    password: &str,
+    kdf: KdfParams,
+) -> Result<Vec<u8>, CryptoError> {
     let mut salt = [0u8; SALT_SIZE];
     let mut nonce_bytes = [0u8; NONCE_SIZE];
     let mut rng = rand::thread_rng();
     rng.fill_bytes(&mut salt);
     rng.fill_bytes(&mut nonce_bytes);
 
-    let key = derive_key(
-        password,
-        &salt,
-        ARGON2_ITERATIONS,
-        ARGON2_LANES,
-        ARGON2_MEMORY_COST,
-    )?;
+    let key = derive_key(password, &salt, kdf.iterations, kdf.lanes, kdf.memory_cost)?;
 
     let cipher = Aes256Gcm::new_from_slice(&*key)
         .map_err(|e| CryptoError::Internal(format!("AES key init failed: {e}")))?;
@@ -193,9 +229,9 @@ pub fn encrypt_file(
         magic: FILE_MAGIC.to_string(),
         version: FORMAT_VERSION,
         kdf: KDF_NAME.to_string(),
-        iterations: ARGON2_ITERATIONS,
-        lanes: ARGON2_LANES,
-        memory_cost: ARGON2_MEMORY_COST,
+        iterations: kdf.iterations,
+        lanes: kdf.lanes,
+        memory_cost: kdf.memory_cost,
         cipher: CIPHER_NAME.to_string(),
         salt: BASE64.encode(salt),
         nonce: BASE64.encode(nonce_bytes),
@@ -382,6 +418,29 @@ mod tests {
         let (text, decoded_meta) = decrypt_file(&raw, "SecretPw!2026").expect("decrypt");
         assert_eq!(text, "Body text here");
         assert_eq!(decoded_meta, meta);
+    }
+
+    #[test]
+    fn kdf_presets_embed_expected_params_and_round_trip() {
+        let high = kdf_params_for_preset(Some("high"));
+        assert_eq!(high.memory_cost, 128 * 1024);
+        assert_eq!(high.iterations, 4);
+        assert_eq!(high.lanes, 4);
+
+        let paranoid = kdf_params_for_preset(Some("paranoid"));
+        assert_eq!(paranoid.memory_cost, 256 * 1024);
+        assert_eq!(paranoid.iterations, 6);
+        assert_eq!(paranoid.lanes, 4);
+
+        // Unknown preset falls back to Standard
+        let def = kdf_params_for_preset(Some("unknown"));
+        assert_eq!(def, KdfParams::default());
+
+        let raw = encrypt_file_with_params("High tier secret", None, "pw", high).unwrap();
+        let env: SifrEnvelope = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(env.memory_cost, 128 * 1024);
+        assert_eq!(env.iterations, 4);
+        assert_eq!(decrypt_text(&raw, "pw").unwrap(), "High tier secret");
     }
 
     #[test]
