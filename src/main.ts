@@ -148,6 +148,7 @@ class SifreliApp {
       onPaste: () => void this.editor.paste(),
       onUndo: () => this.editor.undo(),
       onRedo: () => this.editor.redo(),
+      onToggleWordWrap: () => this.toggleWordWrap(),
       onFind: () => this.showFindDialog(false),
       onReplace: () => this.showFindDialog(true),
       onArchiveFile: () => void this.archiveActiveFile(),
@@ -163,7 +164,11 @@ class SifreliApp {
       const cur = this.activeTab();
       if (cur) {
         this.suppressingDirty = true;
-        this.editor.setState(cur.editorState, this.isArchivedTab(cur));
+        this.editor.setState(
+          cur.editorState,
+          this.isArchivedTab(cur),
+          Boolean(cur.wordWrap)
+        );
         this.suppressingDirty = false;
         this.applyEditorFont();
       }
@@ -337,6 +342,7 @@ class SifreliApp {
       isModified: false,
       mtime: 0,
       fontZoom: this.settings.editor_font_zoom || 0,
+      wordWrap: false,
       metadata: emptyFileMetadata(this.settings.default_author || ""),
       editorState: this.editor.createState(""),
     };
@@ -352,7 +358,11 @@ class SifreliApp {
     if (!tab) return;
     this.activeTabId = tab.id;
     this.suppressingDirty = true;
-    this.editor.setState(tab.editorState, this.isArchivedTab(tab));
+    this.editor.setState(
+      tab.editorState,
+      this.isArchivedTab(tab),
+      Boolean(tab.wordWrap)
+    );
     this.suppressingDirty = false;
     this.renderTabs();
     this.applyEditorFont();
@@ -630,6 +640,7 @@ class SifreliApp {
     );
     const isArch = this.isArchivedTab(tab);
     this.toolbar?.setArchiveState(Boolean(tab) && !isArch, isArch);
+    this.toolbar?.setWordWrapActive(Boolean(tab?.wordWrap));
   }
 
   public async closeTab(tabId: string): Promise<boolean> {
@@ -847,6 +858,7 @@ class SifreliApp {
         isModified: false,
         mtime: 0,
         fontZoom: this.settings.editor_font_zoom || 0,
+        wordWrap: false,
         metadata: emptyFileMetadata(),
         editorState: this.editor.createState(""),
       };
@@ -858,13 +870,14 @@ class SifreliApp {
     tab.usedMasterPassword = resp.used_master;
     tab.isModified = false;
     tab.mtime = resp.mtime;
+    tab.wordWrap = false;
     tab.metadata = resp.metadata ?? emptyFileMetadata();
     const archivedReadOnly = this.isArchivedTab(tab);
-    tab.editorState = this.editor.createState(resp.content, archivedReadOnly);
+    tab.editorState = this.editor.createState(resp.content, archivedReadOnly, false);
 
     this.activeTabId = tab.id;
     this.suppressingDirty = true;
-    this.editor.setState(tab.editorState, archivedReadOnly);
+    this.editor.setState(tab.editorState, archivedReadOnly, false);
     this.suppressingDirty = false;
     this.renderTabs();
     this.updateWindowTitle();
@@ -1610,6 +1623,14 @@ class SifreliApp {
         false,
         Boolean(this.settings.show_cursor_indicator)
       );
+      addMenuItem(
+        drop,
+        "Word Wrap",
+        "Alt+Z",
+        () => this.toggleWordWrap(),
+        false,
+        Boolean(this.activeTab()?.wordWrap)
+      );
       addMenuSep(drop);
 
       addSubMenu(drop, "Editor Font", (sub) => {
@@ -2146,6 +2167,15 @@ class SifreliApp {
     await this.saveSettingsNow();
   }
 
+  private toggleWordWrap(): void {
+    const tab = this.activeTab();
+    if (!tab) return;
+    tab.wordWrap = !tab.wordWrap;
+    this.editor.setWordWrap(tab.wordWrap);
+    this.toolbar?.setWordWrapActive(tab.wordWrap);
+    this.updateRulerAndIndicator();
+  }
+
   private async selectFontPreset(idx: number): Promise<void> {
     this.settings.editor_font_preset = idx;
     this.applyEditorFont();
@@ -2654,6 +2684,7 @@ class SifreliApp {
       isModified: false,
       mtime: 0,
       fontZoom: 0,
+      wordWrap: false,
       metadata: emptyFileMetadata(),
       editorState: this.editor.createState(text),
       customTitle: "Keyboard Map",
@@ -2720,6 +2751,13 @@ class SifreliApp {
       if (e.key === "F11" && e.ctrlKey && e.shiftKey && !e.altKey) {
         e.preventDefault();
         void this.showMarkerList();
+        return;
+      }
+
+      // Alt+Z Word Wrap toggle (per tab)
+      if (e.altKey && !e.ctrlKey && !e.shiftKey && key === "z") {
+        e.preventDefault();
+        this.toggleWordWrap();
         return;
       }
 

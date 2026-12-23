@@ -10,6 +10,7 @@ export interface ToolbarActions {
   onPaste: () => void;
   onUndo: () => void;
   onRedo: () => void;
+  onToggleWordWrap: () => void;
   onFind: () => void;
   onReplace: () => void;
   onArchiveFile: () => void;
@@ -41,6 +42,7 @@ const SVG = {
   paste: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/></svg>`,
   undo: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>`,
   redo: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 14 20 9 15 4"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/></svg>`,
+  wordWrap: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="6" x2="21" y2="6"/><path d="M3 12h15a3 3 0 1 1 0 6h-4"/><polyline points="16 16 14 18 16 20"/><line x1="3" y1="18" x2="10" y2="18"/></svg>`,
   find: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>`,
   replace: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>`,
   archive: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="12" y1="11" x2="12" y2="17"/><polyline points="9 14 12 17 15 14"/></svg>`,
@@ -53,6 +55,7 @@ const SVG = {
 
 export class AppToolbar {
   private readonly el: HTMLElement;
+  private wordWrapBtn: HTMLButtonElement | null = null;
   private lockBtn: HTMLButtonElement | null = null;
   private archiveBtn: HTMLButtonElement | null = null;
   private unarchiveBtn: HTMLButtonElement | null = null;
@@ -73,6 +76,8 @@ export class AppToolbar {
       { sep: true },
       { id: "undo", title: "Undo (Ctrl+Z)", svg: SVG.undo, colorGroup: 2, onClick: actions.onUndo },
       { id: "redo", title: "Redo (Ctrl+Y)", svg: SVG.redo, colorGroup: 2, onClick: actions.onRedo },
+      { sep: true },
+      { id: "wordWrap", title: "Word Wrap (Alt+Z)", svg: SVG.wordWrap, colorGroup: 2, onClick: actions.onToggleWordWrap },
       { sep: true },
       { id: "find", title: "Find... (Ctrl+F)", svg: SVG.find, colorGroup: 3, onClick: actions.onFind },
       { id: "replace", title: "Replace... (Ctrl+H)", svg: SVG.replace, colorGroup: 3, onClick: actions.onReplace },
@@ -102,7 +107,10 @@ export class AppToolbar {
       btn.title = item.title ?? "";
       btn.innerHTML = item.svg ?? "";
       btn.addEventListener("click", () => item.onClick?.());
-      if (item.id === "lock") {
+      if (item.id === "wordWrap") {
+        this.wordWrapBtn = btn;
+        btn.setAttribute("aria-pressed", "false");
+      } else if (item.id === "lock") {
         this.lockBtn = btn;
       } else if (item.id === "archive") {
         this.archiveBtn = btn;
@@ -116,6 +124,13 @@ export class AppToolbar {
 
   public setVisible(visible: boolean): void {
     this.el.classList.toggle("hidden", !visible);
+  }
+
+  public setWordWrapActive(active: boolean): void {
+    if (this.wordWrapBtn) {
+      this.wordWrapBtn.classList.toggle("active", active);
+      this.wordWrapBtn.setAttribute("aria-pressed", String(active));
+    }
   }
 
   public setLockEnabled(enabled: boolean): void {

@@ -140,6 +140,7 @@ export interface TabDoc {
   isModified: boolean;
   mtime: number;
   fontZoom: number;
+  wordWrap: boolean;
   metadata: FileMetadata;
   editorState: EditorState;
   customTitle?: string;

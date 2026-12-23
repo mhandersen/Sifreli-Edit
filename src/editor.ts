@@ -247,6 +247,7 @@ export class SifreliEditor {
   private readonly cursorIndicatorComp = new Compartment();
   private readonly fontComp = new Compartment();
   private readonly readOnlyComp = new Compartment();
+  private readonly wordWrapComp = new Compartment();
   private readonly callbacks: EditorCallbacks;
   private showLineNumbers: boolean;
   private showCursorIndicator: boolean;
@@ -288,7 +289,11 @@ export class SifreliEditor {
     });
   }
 
-  public createState(text: string, readOnly = false): EditorState {
+  public createState(
+    text: string,
+    readOnly = false,
+    wordWrap = false
+  ): EditorState {
     return EditorState.create({
       doc: text,
       extensions: [
@@ -312,6 +317,7 @@ export class SifreliEditor {
         this.lineNumbersComp.of(this.showLineNumbers ? lineNumbers() : []),
         this.fontComp.of(this.fontExtension()),
         this.readOnlyComp.of(EditorState.readOnly.of(readOnly)),
+        this.wordWrapComp.of(wordWrap ? EditorView.lineWrapping : []),
         keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap]),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
@@ -325,7 +331,11 @@ export class SifreliEditor {
     });
   }
 
-  public setState(state: EditorState, readOnly = false): void {
+  public setState(
+    state: EditorState,
+    readOnly = false,
+    wordWrap = false
+  ): void {
     this.view.setState(state);
     this.view.dispatch({
       effects: [
@@ -337,9 +347,20 @@ export class SifreliEditor {
         ),
         this.fontComp.reconfigure(this.fontExtension()),
         this.readOnlyComp.reconfigure(EditorState.readOnly.of(readOnly)),
+        this.wordWrapComp.reconfigure(
+          wordWrap ? EditorView.lineWrapping : []
+        ),
       ],
     });
     this.emitCursor(this.view.state);
+  }
+
+  public setWordWrap(enabled: boolean): void {
+    this.view.dispatch({
+      effects: this.wordWrapComp.reconfigure(
+        enabled ? EditorView.lineWrapping : []
+      ),
+    });
   }
 
   public setReadOnly(readOnly: boolean): void {

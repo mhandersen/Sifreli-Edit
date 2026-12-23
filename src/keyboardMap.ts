@@ -53,6 +53,7 @@ export function buildKeyboardMapText(): string {
         ["Line Number", "Ctrl+Shift+L"],
         ["Ruler", "Alt+Shift+R"],
         ["Cursor Indicator", "Alt+Shift+C"],
+        ["Word Wrap", "Alt+Z"],
         ["Larger Font Size", "Ctrl++"],
         ["Smaller Font Size", "Ctrl+-"],
         ["Reset Zoom to 100%", "Ctrl+0"],
