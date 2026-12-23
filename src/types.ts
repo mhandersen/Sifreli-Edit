@@ -25,6 +25,9 @@ export interface AppSettings {
   auto_lock_minutes: number;
   lock_screen_matrix_rain: boolean;
   enforce_encryption: boolean;
+  backup_on_save: boolean;
+  backup_folder: string;
+  backup_filename_suffix: string;
   reload_files_on_startup: boolean;
   last_open_files: string[];
   last_active_file: string | null;
@@ -64,6 +67,11 @@ export type OpenFileResponse =
   | { status: "wrong_password"; path: string }
   | { status: "corrupted"; path: string; message: string }
   | { status: "error"; path: string; message: string };
+
+export interface SaveFileResponse {
+  mtime: number;
+  backup_error: string | null;
+}
 
 export interface TabDoc {
   id: string;

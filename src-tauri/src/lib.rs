@@ -12,7 +12,7 @@ use tauri::State;
 use zeroize::Zeroizing;
 
 use crate::crypto::{MasterVerifier, CIPHER_NAME, KDF_NAME};
-use crate::file_ops::OpenFileResponse;
+use crate::file_ops::{BackupOptions, OpenFileResponse, SaveFileResponse};
 use crate::search::FolderSearchResult;
 use crate::settings::AppSettings;
 
@@ -237,8 +237,9 @@ async fn cmd_save_file(
     password: Option<String>,
     use_master: bool,
     use_session_password: bool,
+    backup: Option<BackupOptions>,
     state: State<'_, AppState>,
-) -> Result<u64, String> {
+) -> Result<SaveFileResponse, String> {
     let resolved_pw: Option<Zeroizing<String>> = if !encrypted {
         None
     } else if let Some(pw) = password {
@@ -265,12 +266,13 @@ async fn cmd_save_file(
     }
 
     let pw_for_store = resolved_pw.clone();
-    let mtime = tauri::async_runtime::spawn_blocking(move || {
+    let resp = tauri::async_runtime::spawn_blocking(move || {
         file_ops::save_file_blocking(
             &path,
             &content,
             encrypted,
             resolved_pw.as_deref().map(|s| s.as_str()),
+            backup.as_ref(),
         )
     })
     .await
@@ -286,7 +288,7 @@ async fn cmd_save_file(
         }
     }
 
-    Ok(mtime)
+    Ok(resp)
 }
 
 #[tauri::command]

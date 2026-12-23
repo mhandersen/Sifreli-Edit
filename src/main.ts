@@ -25,6 +25,7 @@ import {
   MONOSPACE_FONTS,
   type AppSettings,
   type OpenFileResponse,
+  type SaveFileResponse,
   type TabDoc,
 } from "./types";
 
@@ -688,7 +689,7 @@ class SifreliApp {
     }
 
     try {
-      const mtime = await invoke<number>("cmd_save_file", {
+      const saveRes = await invoke<SaveFileResponse>("cmd_save_file", {
         tabId: tab.id,
         path: targetPath,
         content,
@@ -696,17 +697,28 @@ class SifreliApp {
         password: explicitPassword,
         useMaster,
         useSessionPassword,
+        backup: {
+          enabled: Boolean(this.settings.backup_on_save),
+          folder: this.settings.backup_folder || "",
+          suffix: this.settings.backup_filename_suffix || "",
+        },
       });
       tab.filePath = targetPath;
       tab.isEncrypted = saveEncrypted;
       tab.isModified = false;
-      tab.mtime = mtime;
+      tab.mtime = saveRes.mtime;
       this.renderTabs();
       this.updateWindowTitle();
       this.updateStatusBar();
       await this.recordRecentFile(targetPath);
 
-      if (usedAutoMaster && (isFirstSave || convertingUnenc)) {
+      if (saveRes.backup_error) {
+        this.toast.show(
+          `Saved, but backup failed: ${saveRes.backup_error}`,
+          "warning",
+          5500
+        );
+      } else if (usedAutoMaster && (isFirstSave || convertingUnenc)) {
         this.toast.show("Saved, using master password", "success");
       } else if (convertingUnenc) {
         this.toast.show("File encrypted and saved as .sifr", "success");

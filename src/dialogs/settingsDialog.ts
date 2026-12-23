@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { THEMES, THEME_LABELS, normalizeThemeId, type ThemePalette } from "../themes";
 import type { AppSettings, MasterVerifier } from "../types";
 import { showPasswordDialog } from "./passwordDialog";
@@ -443,6 +444,25 @@ export function showSettingsDialog(
             <div class="muted-line">When enabled, saving an unencrypted .txt file will convert and encrypt it as a .sifr file.</div>
           </div>
           <div class="settings-group">
+            <div class="settings-group-title">Backup</div>
+            <label class="cb-label">
+              <input type="checkbox" class="fl-backup-on" />
+              Create backup file when saving
+            </label>
+            <div class="fl-backup-opts" style="display:flex;flex-direction:column;gap:8px;margin-top:6px">
+              <div class="form-row">
+                <label class="form-label" style="width:140px">Backup folder:</label>
+                <input type="text" class="text-input fl-backup-folder" placeholder="e.g. C:\\Dropbox\\SifreliEdit-Backup" style="flex:1" />
+                <button type="button" class="btn btn-sm fl-backup-browse">Browse...</button>
+              </div>
+              <div class="form-row">
+                <label class="form-label" style="width:140px">Append to filename:</label>
+                <input type="text" class="text-input fl-backup-suffix" placeholder="Optional, e.g. -backup" style="max-width:200px" />
+              </div>
+              <div class="muted-line fl-backup-preview"></div>
+            </div>
+          </div>
+          <div class="settings-group">
             <div class="settings-group-title">Recent Files</div>
             <div class="form-row">
               <label class="form-label" style="width:180px">Number of recent files (1–100):</label>
@@ -454,6 +474,61 @@ export function showSettingsDialog(
         enfCb.checked = Boolean(draft.enforce_encryption);
         enfCb.addEventListener("change", () => {
           draft.enforce_encryption = enfCb.checked;
+        });
+
+        const bkCb = contentEl.querySelector(".fl-backup-on") as HTMLInputElement;
+        const bkOpts = contentEl.querySelector(".fl-backup-opts") as HTMLDivElement;
+        const bkFolder = contentEl.querySelector(".fl-backup-folder") as HTMLInputElement;
+        const bkBrowse = contentEl.querySelector(".fl-backup-browse") as HTMLButtonElement;
+        const bkSuffix = contentEl.querySelector(".fl-backup-suffix") as HTMLInputElement;
+        const bkPreview = contentEl.querySelector(".fl-backup-preview") as HTMLDivElement;
+
+        bkCb.checked = Boolean(draft.backup_on_save);
+        bkFolder.value = draft.backup_folder || "";
+        bkSuffix.value = draft.backup_filename_suffix || "";
+
+        const syncBackupUi = () => {
+          const enabled = Boolean(draft.backup_on_save);
+          bkOpts.style.opacity = enabled ? "1" : "0.5";
+          bkFolder.disabled = !enabled;
+          bkBrowse.disabled = !enabled;
+          bkSuffix.disabled = !enabled;
+          const safeSuffix = (draft.backup_filename_suffix || "").replace(
+            /[\\/:*?"<>|]/g,
+            ""
+          );
+          const exampleName = `hejsa${safeSuffix}.sifr`;
+          const folderTrim = (draft.backup_folder || "").trim();
+          bkPreview.textContent = folderTrim
+            ? `Example: hejsa.sifr → ${folderTrim.replace(/[\\/]+$/, "")}\\${exampleName}`
+            : `Example: hejsa.sifr → ${exampleName} (overwrites on each save)`;
+        };
+        syncBackupUi();
+
+        bkCb.addEventListener("change", () => {
+          draft.backup_on_save = bkCb.checked;
+          syncBackupUi();
+        });
+        bkFolder.addEventListener("input", () => {
+          draft.backup_folder = bkFolder.value;
+          syncBackupUi();
+        });
+        bkSuffix.addEventListener("input", () => {
+          draft.backup_filename_suffix = bkSuffix.value;
+          syncBackupUi();
+        });
+        bkBrowse.addEventListener("click", async () => {
+          const picked = await openDialog({
+            directory: true,
+            multiple: false,
+            defaultPath: bkFolder.value.trim() || undefined,
+            title: "Select Backup Folder",
+          });
+          if (typeof picked === "string" && picked) {
+            draft.backup_folder = picked;
+            bkFolder.value = picked;
+            syncBackupUi();
+          }
         });
 
         const recEl = contentEl.querySelector(".fl-recent") as HTMLInputElement;

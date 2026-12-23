@@ -219,13 +219,20 @@ mod tests {
         let sifr_master = dir.join("beta.sifr");
         let sifr_other = dir.join("gamma.sifr");
 
-        save_file_blocking(txt.to_str().unwrap(), "Hello world\nSecret token here", false, None)
-            .unwrap();
+        save_file_blocking(
+            txt.to_str().unwrap(),
+            "Hello world\nSecret token here",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
         save_file_blocking(
             sifr_master.to_str().unwrap(),
             "Another secret token inside",
             true,
             Some("master-pw"),
+            None,
         )
         .unwrap();
         save_file_blocking(
@@ -233,6 +240,7 @@ mod tests {
             "Hidden secret token",
             true,
             Some("other-pw"),
+            None,
         )
         .unwrap();
 
