@@ -1,0 +1,362 @@
+pub mod crypto;
+pub mod file_ops;
+pub mod search;
+pub mod settings;
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Mutex;
+
+use serde::Serialize;
+use tauri::State;
+use zeroize::Zeroizing;
+
+use crate::crypto::{MasterVerifier, CIPHER_NAME, KDF_NAME};
+use crate::file_ops::OpenFileResponse;
+use crate::search::FolderSearchResult;
+use crate::settings::AppSettings;
+
+pub struct AppState {
+    /// Unlocked Master Password held strictly in Rust memory and wiped on lock.
+    pub master_password: Mutex<Option<Zeroizing<String>>>,
+    /// Per-tab encryption passwords held strictly in Rust memory (keyed by tab_id).
+    pub tab_passwords: Mutex<HashMap<String, Zeroizing<String>>>,
+    /// File paths passed via command line at launch.
+    pub cli_files: Mutex<Vec<String>>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        let cli_files = std::env::args()
+            .skip(1)
+            .filter(|a| Path::new(a).is_file())
+            .collect();
+        Self {
+            master_password: Mutex::new(None),
+            tab_passwords: Mutex::new(HashMap::new()),
+            cli_files: Mutex::new(cli_files),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct AppInfo {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub author: &'static str,
+    pub company: &'static str,
+    pub website: &'static str,
+    pub manual_url: &'static str,
+    pub license: &'static str,
+    pub license_url: &'static str,
+    pub kdf: &'static str,
+    pub cipher: &'static str,
+}
+
+#[tauri::command]
+fn get_app_info() -> AppInfo {
+    AppInfo {
+        name: "Sifreli Edit",
+        version: "1.0.0",
+        author: "Michael Holm Andersen",
+        company: "Zorkytech Inc",
+        website: "https://sifreliedit.com/",
+        manual_url: "https://sifreliedit.com/manual/",
+        license: "GNU General Public License v3.0 or later",
+        license_url: "https://www.gnu.org/licenses/gpl-3.0.html",
+        kdf: KDF_NAME,
+        cipher: CIPHER_NAME,
+    }
+}
+
+#[tauri::command]
+fn cmd_load_settings() -> AppSettings {
+    settings::load_settings()
+}
+
+#[tauri::command]
+fn cmd_save_settings(new_settings: AppSettings) -> Result<(), String> {
+    settings::save_settings(&new_settings)
+}
+
+#[tauri::command]
+fn cmd_get_cli_files(state: State<'_, AppState>) -> Vec<String> {
+    state
+        .cli_files
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn cmd_filter_existing_files(paths: Vec<String>) -> Vec<String> {
+    paths
+        .into_iter()
+        .filter(|p| Path::new(p).is_file())
+        .collect()
+}
+
+#[tauri::command]
+fn cmd_get_master_unlocked(state: State<'_, AppState>) -> bool {
+    state
+        .master_password
+        .lock()
+        .map(|guard| guard.is_some())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+async fn cmd_set_master_password(
+    password: String,
+    state: State<'_, AppState>,
+) -> Result<MasterVerifier, String> {
+    let pw = Zeroizing::new(password);
+    let pw_clone = pw.clone();
+    let verifier = tauri::async_runtime::spawn_blocking(move || {
+        crypto::create_master_verifier(&pw_clone).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))??;
+
+    let mut guard = state
+        .master_password
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?;
+    *guard = Some(pw);
+    Ok(verifier)
+}
+
+#[tauri::command]
+async fn cmd_unlock_master(
+    password: String,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let verifier = settings::load_settings().master_password_verifier;
+    let Some(v) = verifier else {
+        return Ok(false);
+    };
+    let candidate = Zeroizing::new(password);
+    let candidate_clone = candidate.clone();
+    let ok = tauri::async_runtime::spawn_blocking(move || {
+        crypto::verify_master_password(&candidate_clone, &v)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?;
+
+    if ok {
+        let mut guard = state
+            .master_password
+            .lock()
+            .map_err(|_| "State lock poisoned".to_string())?;
+        *guard = Some(candidate);
+    }
+    Ok(ok)
+}
+
+#[tauri::command]
+fn cmd_lock_master(state: State<'_, AppState>) -> Result<(), String> {
+    let mut guard = state
+        .master_password
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?;
+    *guard = None;
+    Ok(())
+}
+
+#[tauri::command]
+fn cmd_clear_tab_password(tab_id: String, state: State<'_, AppState>) {
+    if let Ok(mut map) = state.tab_passwords.lock() {
+        map.remove(&tab_id);
+    }
+}
+
+#[tauri::command]
+fn cmd_has_tab_password(tab_id: String, state: State<'_, AppState>) -> bool {
+    state
+        .tab_passwords
+        .lock()
+        .map(|m| m.contains_key(&tab_id))
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+async fn cmd_open_file(
+    tab_id: String,
+    path: String,
+    password: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<OpenFileResponse, String> {
+    let master_clone: Option<Zeroizing<String>> = state
+        .master_password
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?
+        .clone();
+
+    let explicit_pw = password.map(Zeroizing::new);
+    let explicit_for_store = explicit_pw.clone();
+    let master_for_store = master_clone.clone();
+    let path_clone = path.clone();
+
+    let resp = tauri::async_runtime::spawn_blocking(move || {
+        file_ops::open_file_blocking(
+            &path_clone,
+            explicit_pw.as_deref().map(|s| s.as_str()),
+            master_clone.as_deref().map(|s| s.as_str()),
+        )
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?;
+
+    if let OpenFileResponse::Ok {
+        is_encrypted: true,
+        used_master,
+        ..
+    } = &resp
+    {
+        let chosen = if *used_master {
+            master_for_store
+        } else {
+            explicit_for_store
+        };
+        if let Some(pw) = chosen {
+            if let Ok(mut map) = state.tab_passwords.lock() {
+                map.insert(tab_id, pw);
+            }
+        }
+    }
+
+    Ok(resp)
+}
+
+#[tauri::command]
+async fn cmd_save_file(
+    tab_id: String,
+    path: String,
+    content: String,
+    encrypted: bool,
+    password: Option<String>,
+    use_master: bool,
+    use_session_password: bool,
+    state: State<'_, AppState>,
+) -> Result<u64, String> {
+    let resolved_pw: Option<Zeroizing<String>> = if !encrypted {
+        None
+    } else if let Some(pw) = password {
+        Some(Zeroizing::new(pw))
+    } else if use_master {
+        state
+            .master_password
+            .lock()
+            .map_err(|_| "State lock poisoned".to_string())?
+            .clone()
+    } else if use_session_password {
+        state
+            .tab_passwords
+            .lock()
+            .map_err(|_| "State lock poisoned".to_string())?
+            .get(&tab_id)
+            .cloned()
+    } else {
+        None
+    };
+
+    if encrypted && resolved_pw.is_none() {
+        return Err("Missing encryption password.".to_string());
+    }
+
+    let pw_for_store = resolved_pw.clone();
+    let mtime = tauri::async_runtime::spawn_blocking(move || {
+        file_ops::save_file_blocking(
+            &path,
+            &content,
+            encrypted,
+            resolved_pw.as_deref().map(|s| s.as_str()),
+        )
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))??;
+
+    if let Ok(mut map) = state.tab_passwords.lock() {
+        if encrypted {
+            if let Some(pw) = pw_for_store {
+                map.insert(tab_id, pw);
+            }
+        } else {
+            map.remove(&tab_id);
+        }
+    }
+
+    Ok(mtime)
+}
+
+#[tauri::command]
+async fn cmd_search_folder(
+    folder: String,
+    query: String,
+    case_sensitive: bool,
+    whole_word: bool,
+    state: State<'_, AppState>,
+) -> Result<FolderSearchResult, String> {
+    let mpw = state
+        .master_password
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?
+        .clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        search::search_folder_blocking(
+            &folder,
+            &query,
+            case_sensitive,
+            whole_word,
+            mpw.as_deref().map(|s| s.as_str()),
+        )
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+fn cmd_format_now(kind: String) -> String {
+    let now = chrono::Local::now();
+    match kind.as_str() {
+        "date" => now.format("%d-%m-%Y").to_string(),
+        "date_long" => now.format("%A, %d %B %Y").to_string(),
+        "time" => now.format("%H:%M").to_string(),
+        "time_long" => now.format("%H:%M:%S").to_string(),
+        _ => String::new(),
+    }
+}
+
+#[tauri::command]
+fn cmd_exit_app(app: tauri::AppHandle) {
+    app.exit(0);
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .manage(AppState::default())
+        .invoke_handler(tauri::generate_handler![
+            get_app_info,
+            cmd_load_settings,
+            cmd_save_settings,
+            cmd_get_cli_files,
+            cmd_filter_existing_files,
+            cmd_get_master_unlocked,
+            cmd_set_master_password,
+            cmd_unlock_master,
+            cmd_lock_master,
+            cmd_clear_tab_password,
+            cmd_has_tab_password,
+            cmd_open_file,
+            cmd_save_file,
+            cmd_search_folder,
+            cmd_format_now,
+            cmd_exit_app,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Sifreli Edit");
+}

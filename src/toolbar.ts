@@ -1,0 +1,100 @@
+export interface ToolbarActions {
+  onNew: () => void;
+  onOpen: () => void;
+  onSave: () => void;
+  onSaveAll: () => void;
+  onPrint: () => void;
+  onCut: () => void;
+  onCopy: () => void;
+  onPaste: () => void;
+  onUndo: () => void;
+  onRedo: () => void;
+  onFind: () => void;
+  onReplace: () => void;
+  onSettings: () => void;
+  onLock: () => void;
+}
+
+interface ToolbarItem {
+  id?: string;
+  title?: string;
+  svg?: string;
+  onClick?: () => void;
+  sep?: boolean;
+}
+
+const SVG = {
+  newDoc: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>`,
+  open: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`,
+  save: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>`,
+  saveAll: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h9l5 5v9a2 2 0 0 1-2 2z"/><polyline points="15 21 15 14 7 14 7 21"/><path d="M7 5V3h11l3 3v11h-2"/></svg>`,
+  print: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>`,
+  cut: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/></svg>`,
+  copy: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
+  paste: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/></svg>`,
+  undo: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>`,
+  redo: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 14 20 9 15 4"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/></svg>`,
+  find: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>`,
+  replace: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>`,
+  settings: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
+  lock: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`,
+};
+
+export class AppToolbar {
+  private readonly el: HTMLElement;
+  private lockBtn: HTMLButtonElement | null = null;
+
+  constructor(container: HTMLElement, actions: ToolbarActions) {
+    this.el = container;
+    const items: ToolbarItem[] = [
+      { id: "new", title: "New (Ctrl+N)", svg: SVG.newDoc, onClick: actions.onNew },
+      { id: "open", title: "Open... (Ctrl+O)", svg: SVG.open, onClick: actions.onOpen },
+      { id: "save", title: "Save (Ctrl+S)", svg: SVG.save, onClick: actions.onSave },
+      { id: "saveAll", title: "Save All (Ctrl+Alt+S)", svg: SVG.saveAll, onClick: actions.onSaveAll },
+      { id: "print", title: "Print... (Ctrl+P)", svg: SVG.print, onClick: actions.onPrint },
+      { sep: true },
+      { id: "cut", title: "Cut (Ctrl+X)", svg: SVG.cut, onClick: actions.onCut },
+      { id: "copy", title: "Copy (Ctrl+C)", svg: SVG.copy, onClick: actions.onCopy },
+      { id: "paste", title: "Paste (Ctrl+V)", svg: SVG.paste, onClick: actions.onPaste },
+      { sep: true },
+      { id: "undo", title: "Undo (Ctrl+Z)", svg: SVG.undo, onClick: actions.onUndo },
+      { id: "redo", title: "Redo (Ctrl+Y)", svg: SVG.redo, onClick: actions.onRedo },
+      { sep: true },
+      { id: "find", title: "Find... (Ctrl+F)", svg: SVG.find, onClick: actions.onFind },
+      { id: "replace", title: "Replace... (Ctrl+H)", svg: SVG.replace, onClick: actions.onReplace },
+      { sep: true },
+      { id: "settings", title: "Settings... (Ctrl+,)", svg: SVG.settings, onClick: actions.onSettings },
+      { id: "lock", title: "Lock Editor (Ctrl+Alt+L)", svg: SVG.lock, onClick: actions.onLock },
+    ];
+
+    this.el.innerHTML = "";
+    for (const item of items) {
+      if (item.sep) {
+        const sep = document.createElement("div");
+        sep.className = "toolbar-sep";
+        this.el.appendChild(sep);
+        continue;
+      }
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "toolbar-btn";
+      btn.title = item.title ?? "";
+      btn.innerHTML = item.svg ?? "";
+      btn.addEventListener("click", () => item.onClick?.());
+      if (item.id === "lock") {
+        this.lockBtn = btn;
+      }
+      this.el.appendChild(btn);
+    }
+  }
+
+  public setVisible(visible: boolean): void {
+    this.el.classList.toggle("hidden", !visible);
+  }
+
+  public setLockEnabled(enabled: boolean): void {
+    if (this.lockBtn) {
+      this.lockBtn.disabled = !enabled;
+    }
+  }
+}

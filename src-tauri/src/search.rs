@@ -1,0 +1,254 @@
+//! Folder-wide search across plaintext `.txt` and Master-Password `.sifr` files.
+
+use std::fs;
+use std::path::Path;
+
+use serde::Serialize;
+use walkdir::WalkDir;
+
+use crate::crypto;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FolderSearchHit {
+    pub path: String,
+    pub file_name: String,
+    pub line: usize,
+    pub col: usize,
+    pub length: usize,
+    pub preview: String,
+}
+
+const MAX_RETURNED_HITS: usize = 2_000;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FolderSearchResult {
+    pub hits: Vec<FolderSearchHit>,
+    pub total_matches: usize,
+    pub matched_files: usize,
+    pub skipped_locked: usize,
+    pub truncated: bool,
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn find_line_matches(
+    text: &str,
+    query: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+) -> Vec<(usize, usize, String)> {
+    let mut matches = Vec::new();
+    if query.is_empty() {
+        return matches;
+    }
+
+    let needle = if case_sensitive {
+        query.to_string()
+    } else {
+        query.to_lowercase()
+    };
+
+    for (idx, line) in text.lines().enumerate() {
+        let line_num = idx + 1;
+        let haystack = if case_sensitive {
+            line.to_string()
+        } else {
+            line.to_lowercase()
+        };
+
+        let mut search_from = 0usize;
+        while search_from < haystack.len() {
+            let Some(rel_pos) = haystack[search_from..].find(&needle) else {
+                break;
+            };
+            let byte_pos = search_from + rel_pos;
+            let byte_end = byte_pos + needle.len();
+
+            if whole_word {
+                let before_ok = haystack[..byte_pos]
+                    .chars()
+                    .next_back()
+                    .map(|c| !is_word_char(c))
+                    .unwrap_or(true);
+                let after_ok = haystack[byte_end..]
+                    .chars()
+                    .next()
+                    .map(|c| !is_word_char(c))
+                    .unwrap_or(true);
+                if !(before_ok && after_ok) {
+                    // Advance by one char
+                    let step = haystack[byte_pos..]
+                        .chars()
+                        .next()
+                        .map(|c| c.len_utf8())
+                        .unwrap_or(1);
+                    search_from = byte_pos + step;
+                    continue;
+                }
+            }
+
+            // Convert byte offset to UTF-16 code unit offset for JS/CodeMirror compatibility
+            let col_utf16 = haystack[..byte_pos].encode_utf16().count();
+            matches.push((line_num, col_utf16, line.trim().to_string()));
+            search_from = byte_end.max(byte_pos + 1);
+        }
+    }
+
+    matches
+}
+
+pub fn search_folder_blocking(
+    folder: &str,
+    query: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+    master_password: Option<&str>,
+) -> Result<FolderSearchResult, String> {
+    let root = Path::new(folder);
+    if !root.is_dir() {
+        return Err(format!("Folder does not exist: {folder}"));
+    }
+    if query.is_empty() {
+        return Ok(FolderSearchResult {
+            hits: Vec::new(),
+            total_matches: 0,
+            matched_files: 0,
+            skipped_locked: 0,
+            truncated: false,
+        });
+    }
+
+    let query_utf16_len = query.encode_utf16().count();
+    let mut hits = Vec::new();
+    let mut total_matches = 0usize;
+    let mut matched_files = 0usize;
+    let mut skipped_locked = 0usize;
+    let mut truncated = false;
+
+    for entry in WalkDir::new(root)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext != "sifr" && ext != "txt" {
+            continue;
+        }
+
+        let Ok(raw) = fs::read(path) else {
+            continue;
+        };
+
+        let text = if ext == "sifr" || crypto::is_sifr_payload(&raw) {
+            if let Some(mpw) = master_password {
+                match crypto::decrypt_text(&raw, mpw) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        skipped_locked += 1;
+                        continue;
+                    }
+                }
+            } else {
+                skipped_locked += 1;
+                continue;
+            }
+        } else {
+            String::from_utf8(raw)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+        };
+
+        let line_hits = find_line_matches(&text, query, case_sensitive, whole_word);
+        if !line_hits.is_empty() {
+            matched_files += 1;
+            total_matches += line_hits.len();
+            let path_str = path.to_string_lossy().into_owned();
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&path_str)
+                .to_string();
+            for (line, col, preview) in line_hits {
+                if hits.len() < MAX_RETURNED_HITS {
+                    hits.push(FolderSearchHit {
+                        path: path_str.clone(),
+                        file_name: file_name.clone(),
+                        line,
+                        col,
+                        length: query_utf16_len,
+                        preview,
+                    });
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+    }
+
+    Ok(FolderSearchResult {
+        hits,
+        total_matches,
+        matched_files,
+        skipped_locked,
+        truncated,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file_ops::save_file_blocking;
+    use std::env;
+
+    #[test]
+    fn search_folder_finds_plaintext_and_master_sifr_and_skips_other_sifr() {
+        let dir = env::temp_dir().join("sifreli_tauri_search_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let txt = dir.join("alpha.txt");
+        let sifr_master = dir.join("beta.sifr");
+        let sifr_other = dir.join("gamma.sifr");
+
+        save_file_blocking(txt.to_str().unwrap(), "Hello world\nSecret token here", false, None)
+            .unwrap();
+        save_file_blocking(
+            sifr_master.to_str().unwrap(),
+            "Another secret token inside",
+            true,
+            Some("master-pw"),
+        )
+        .unwrap();
+        save_file_blocking(
+            sifr_other.to_str().unwrap(),
+            "Hidden secret token",
+            true,
+            Some("other-pw"),
+        )
+        .unwrap();
+
+        let res = search_folder_blocking(
+            dir.to_str().unwrap(),
+            "secret",
+            false,
+            true,
+            Some("master-pw"),
+        )
+        .unwrap();
+
+        assert_eq!(res.matched_files, 2);
+        assert_eq!(res.skipped_locked, 1);
+        assert_eq!(res.hits.len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

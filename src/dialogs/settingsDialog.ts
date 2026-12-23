@@ -1,0 +1,596 @@
+import { invoke } from "@tauri-apps/api/core";
+import { THEMES, type ThemePalette } from "../themes";
+import type { AppSettings, MasterVerifier } from "../types";
+import { showPasswordDialog } from "./passwordDialog";
+
+interface ColorAreaSpec {
+  label: string;
+  fgKey: keyof ThemePalette | null;
+  bgKey: keyof ThemePalette | null;
+}
+
+const COLOR_AREAS: ColorAreaSpec[] = [
+  { label: "Text", fgKey: "editor_fg", bgKey: "editor_bg" },
+  { label: "Active line", fgKey: null, bgKey: "current_line" },
+  { label: "Text selection", fgKey: "selection_fg", bgKey: "selection_bg" },
+  { label: "Line number", fgKey: "gutter_fg", bgKey: "gutter_bg" },
+  { label: "Ruler", fgKey: "ruler_fg", bgKey: "ruler_bg" },
+  { label: "Cursor indicator", fgKey: "cursor_indicator_fg", bgKey: null },
+  { label: "Marker", fgKey: "marker_fg", bgKey: "marker_bg" },
+  { label: "Multi-line caret", fgKey: "multi_caret_fg", bgKey: null },
+];
+
+type PageId = "general" | "print" | "visual" | "colors" | "files" | "security";
+
+export interface SettingsDialogResult {
+  saved: boolean;
+  settings: AppSettings;
+  masterUnlocked: boolean;
+}
+
+export function showSettingsDialog(
+  initialSettings: AppSettings,
+  initialMasterUnlocked: boolean
+): Promise<SettingsDialogResult> {
+  return new Promise((resolve) => {
+    // Deep clone draft settings so Cancel leaves original untouched
+    const draft: AppSettings = JSON.parse(JSON.stringify(initialSettings));
+    if (!draft.color_overrides || typeof draft.color_overrides !== "object") {
+      draft.color_overrides = {};
+    }
+    let masterUnlocked = initialMasterUnlocked;
+    let activePage: PageId = "general";
+    let selectedColorIdx = 0;
+
+    const backdrop = document.createElement("div");
+    backdrop.className = "modal-backdrop";
+
+    const dlg = document.createElement("div");
+    dlg.className = "modal-dialog settings-dialog";
+    dlg.style.width = "740px";
+    dlg.style.height = "520px";
+    dlg.style.display = "flex";
+    dlg.style.flexDirection = "column";
+
+    dlg.innerHTML = `
+      <div class="modal-header">
+        <span class="modal-title">Settings</span>
+        <button type="button" class="modal-close st-x" title="Close">✕</button>
+      </div>
+      <div class="settings-body">
+        <nav class="settings-tree">
+          <button type="button" class="tree-item active" data-page="general">General</button>
+          <button type="button" class="tree-item tree-child" data-page="print">Print</button>
+          <button type="button" class="tree-item" data-page="visual">Visual</button>
+          <button type="button" class="tree-item tree-child" data-page="colors">Colors</button>
+          <button type="button" class="tree-item" data-page="files">Files</button>
+          <button type="button" class="tree-item" data-page="security">Security</button>
+        </nav>
+        <div class="settings-content"></div>
+      </div>
+      <div class="modal-footer" style="border-top:1px solid var(--border);justify-content:flex-end">
+        <button type="button" class="btn st-cancel">Cancel</button>
+        <button type="button" class="btn primary st-ok">OK</button>
+      </div>
+    `;
+
+    backdrop.appendChild(dlg);
+    document.body.appendChild(backdrop);
+
+    const treeBtns = Array.from(
+      dlg.querySelectorAll<HTMLButtonElement>(".tree-item")
+    );
+    const contentEl = dlg.querySelector(".settings-content") as HTMLDivElement;
+
+    const currentThemeId = (): string =>
+      draft.theme === "bright" ? "bright" : "dark";
+
+    const getThemeOverrides = (): Record<string, string> => {
+      const tid = currentThemeId();
+      if (!draft.color_overrides[tid]) draft.color_overrides[tid] = {};
+      return draft.color_overrides[tid];
+    };
+
+    const renderPage = () => {
+      treeBtns.forEach((b) =>
+        b.classList.toggle("active", b.dataset.page === activePage)
+      );
+      contentEl.innerHTML = "";
+
+      if (activePage === "general") {
+        contentEl.innerHTML = `
+          <div class="settings-group">
+            <div class="settings-group-title">Language</div>
+            <div class="form-row">
+              <label class="form-label">Interface language:</label>
+              <select class="select-input st-lang">
+                <option value="en">English</option>
+                <option value="da">Dansk</option>
+              </select>
+            </div>
+          </div>
+          <div class="settings-group">
+            <div class="settings-group-title">Startup</div>
+            <label class="cb-label">
+              <input type="checkbox" class="st-reload" />
+              Reload working files on startup
+            </label>
+            <div class="muted-line">Automatically re-open the files that were open when Sifreli Edit was last closed.</div>
+          </div>
+        `;
+        const langSel = contentEl.querySelector(".st-lang") as HTMLSelectElement;
+        langSel.value = draft.language || "en";
+        langSel.addEventListener("change", () => {
+          draft.language = langSel.value;
+        });
+
+        const reloadCb = contentEl.querySelector(".st-reload") as HTMLInputElement;
+        reloadCb.checked = Boolean(draft.reload_files_on_startup);
+        reloadCb.addEventListener("change", () => {
+          draft.reload_files_on_startup = reloadCb.checked;
+        });
+      } else if (activePage === "print") {
+        contentEl.innerHTML = `
+          <div class="settings-group">
+            <div class="settings-group-title">Print Options</div>
+            <label class="cb-label"><input type="checkbox" class="pr-header" /> Show Header</label>
+            <label class="cb-label"><input type="checkbox" class="pr-footer" /> Show Footer</label>
+            <label class="cb-label"><input type="checkbox" class="pr-hidelinenum" /> Hide line numbers</label>
+            <label class="cb-label"><input type="checkbox" class="pr-ignorecolor" /> Ignore text color</label>
+            <div class="form-row" style="margin-top:6px">
+              <label class="form-label" style="width:160px">Beginning page number:</label>
+              <input type="number" class="text-input pr-startpage" min="1" max="9999" style="max-width:100px" />
+            </div>
+          </div>
+          <div class="settings-group">
+            <div class="settings-group-title">Margins (cm)</div>
+            <div class="margins-grid">
+              <div class="form-row">
+                <label class="form-label" style="width:70px">Left:</label>
+                <input type="number" step="0.05" min="0" max="10" class="text-input pr-ml" />
+              </div>
+              <div class="form-row">
+                <label class="form-label" style="width:70px">Right:</label>
+                <input type="number" step="0.05" min="0" max="10" class="text-input pr-mr" />
+              </div>
+              <div class="form-row">
+                <label class="form-label" style="width:70px">Top:</label>
+                <input type="number" step="0.05" min="0" max="10" class="text-input pr-mt" />
+              </div>
+              <div class="form-row">
+                <label class="form-label" style="width:70px">Bottom:</label>
+                <input type="number" step="0.05" min="0" max="10" class="text-input pr-mb" />
+              </div>
+            </div>
+          </div>
+        `;
+        const bindCb = (sel: string, key: keyof AppSettings) => {
+          const el = contentEl.querySelector(sel) as HTMLInputElement;
+          el.checked = Boolean(draft[key]);
+          el.addEventListener("change", () => {
+            (draft as Record<string, unknown>)[key as string] = el.checked;
+          });
+        };
+        bindCb(".pr-header", "print_show_header");
+        bindCb(".pr-footer", "print_show_footer");
+        bindCb(".pr-hidelinenum", "print_hide_line_numbers");
+        bindCb(".pr-ignorecolor", "print_ignore_text_color");
+
+        const startEl = contentEl.querySelector(".pr-startpage") as HTMLInputElement;
+        startEl.value = String(draft.print_start_page || 1);
+        startEl.addEventListener("change", () => {
+          draft.print_start_page = Math.max(1, parseInt(startEl.value, 10) || 1);
+        });
+
+        const bindNum = (sel: string, key: keyof AppSettings) => {
+          const el = contentEl.querySelector(sel) as HTMLInputElement;
+          el.value = String(Number(draft[key] ?? 1.25));
+          el.addEventListener("change", () => {
+            const v = parseFloat(el.value);
+            (draft as Record<string, unknown>)[key as string] = Number.isNaN(v)
+              ? 1.25
+              : Math.max(0, Math.min(10, v));
+          });
+        };
+        bindNum(".pr-ml", "print_margin_left_cm");
+        bindNum(".pr-mr", "print_margin_right_cm");
+        bindNum(".pr-mt", "print_margin_top_cm");
+        bindNum(".pr-mb", "print_margin_bottom_cm");
+      } else if (activePage === "visual") {
+        const transVal = Math.max(
+          1,
+          Math.min(5, Number(draft.block_cursor_transparency) || 1)
+        );
+        const pctLabel = (step: number) => `${Math.round((step - 1) * 12.5)}%`;
+
+        contentEl.innerHTML = `
+          <div class="settings-group">
+            <div class="settings-group-title">Appearance</div>
+            <div class="form-row">
+              <label class="form-label" style="width:140px">Skin / Theme:</label>
+              <select class="select-input vs-theme">
+                <option value="dark">Dark</option>
+                <option value="bright">Bright</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label class="form-label" style="width:140px">Scrollbar width (px):</label>
+              <input type="number" class="text-input vs-sbw" min="6" max="32" style="max-width:100px" />
+            </div>
+          </div>
+          <div class="settings-group">
+            <div class="settings-group-title">Cursor</div>
+            <label class="cb-label">
+              <input type="checkbox" class="vs-bc" />
+              Use block cursor
+            </label>
+            <div class="vs-bc-opts" style="display:flex;flex-direction:column;gap:8px;margin-top:6px">
+              <div class="form-row">
+                <label class="form-label" style="width:140px">Block cursor color:</label>
+                <input type="color" class="color-picker vs-bccolor" />
+                <span class="muted-line vs-bchex"></span>
+              </div>
+              <div class="form-row">
+                <label class="form-label" style="width:140px">Transparency (1–5):</label>
+                <input type="range" min="1" max="5" step="1" class="vs-bctrans" style="flex:1" />
+                <span class="muted-line vs-bctrans-val" style="width:65px;text-align:right"></span>
+              </div>
+            </div>
+          </div>
+          <div class="settings-group">
+            <div class="settings-group-title">Toolbar</div>
+            <label class="cb-label">
+              <input type="checkbox" class="vs-showtb" />
+              Show Toolbar
+            </label>
+            <div class="form-row" style="margin-top:6px">
+              <label class="form-label" style="width:140px">Toolbar icons color:</label>
+              <input type="color" class="color-picker vs-tbcolor" />
+              <span class="muted-line vs-tbhex"></span>
+              <button type="button" class="btn btn-sm vs-tbdef">Default</button>
+            </div>
+          </div>
+        `;
+
+        const themeSel = contentEl.querySelector(".vs-theme") as HTMLSelectElement;
+        themeSel.value = currentThemeId();
+        themeSel.addEventListener("change", () => {
+          draft.theme = themeSel.value;
+        });
+
+        const sbwEl = contentEl.querySelector(".vs-sbw") as HTMLInputElement;
+        sbwEl.value = String(draft.scrollbar_width || 11);
+        sbwEl.addEventListener("change", () => {
+          draft.scrollbar_width = Math.max(
+            6,
+            Math.min(32, parseInt(sbwEl.value, 10) || 11)
+          );
+        });
+
+        const bcCb = contentEl.querySelector(".vs-bc") as HTMLInputElement;
+        const bcOpts = contentEl.querySelector(".vs-bc-opts") as HTMLDivElement;
+        const bcColor = contentEl.querySelector(".vs-bccolor") as HTMLInputElement;
+        const bcHex = contentEl.querySelector(".vs-bchex") as HTMLSpanElement;
+        const bcTrans = contentEl.querySelector(".vs-bctrans") as HTMLInputElement;
+        const bcTransVal = contentEl.querySelector(".vs-bctrans-val") as HTMLSpanElement;
+
+        bcCb.checked = Boolean(draft.block_cursor);
+        bcColor.value = draft.block_cursor_color || "#14B8A6";
+        bcHex.textContent = bcColor.value.toUpperCase();
+        bcTrans.value = String(transVal);
+        bcTransVal.textContent = `${transVal} (${pctLabel(transVal)})`;
+        bcOpts.style.opacity = bcCb.checked ? "1" : "0.5";
+
+        bcCb.addEventListener("change", () => {
+          draft.block_cursor = bcCb.checked;
+          bcOpts.style.opacity = bcCb.checked ? "1" : "0.5";
+        });
+        bcColor.addEventListener("input", () => {
+          draft.block_cursor_color = bcColor.value.toUpperCase();
+          bcHex.textContent = draft.block_cursor_color;
+        });
+        bcTrans.addEventListener("input", () => {
+          const v = parseInt(bcTrans.value, 10);
+          draft.block_cursor_transparency = v;
+          bcTransVal.textContent = `${v} (${pctLabel(v)})`;
+        });
+
+        const tbCb = contentEl.querySelector(".vs-showtb") as HTMLInputElement;
+        const tbColor = contentEl.querySelector(".vs-tbcolor") as HTMLInputElement;
+        const tbHex = contentEl.querySelector(".vs-tbhex") as HTMLSpanElement;
+        const tbDef = contentEl.querySelector(".vs-tbdef") as HTMLButtonElement;
+
+        tbCb.checked = draft.show_toolbar !== false;
+        const defaultTb = THEMES[currentThemeId()]?.text ?? "#E6EAF0";
+        tbColor.value = draft.toolbar_icon_color || defaultTb;
+        tbHex.textContent = draft.toolbar_icon_color
+          ? draft.toolbar_icon_color.toUpperCase()
+          : "(Theme default)";
+
+        tbCb.addEventListener("change", () => {
+          draft.show_toolbar = tbCb.checked;
+        });
+        tbColor.addEventListener("input", () => {
+          draft.toolbar_icon_color = tbColor.value.toUpperCase();
+          tbHex.textContent = draft.toolbar_icon_color;
+        });
+        tbDef.addEventListener("click", () => {
+          draft.toolbar_icon_color = "";
+          tbColor.value = THEMES[currentThemeId()]?.text ?? "#E6EAF0";
+          tbHex.textContent = "(Theme default)";
+        });
+      } else if (activePage === "colors") {
+        const tid = currentThemeId();
+        const basePalette = THEMES[tid] ?? THEMES.dark;
+        const overrides = getThemeOverrides();
+
+        contentEl.innerHTML = `
+          <div class="muted-line">Customizing colors for <strong>${tid === "bright" ? "Bright" : "Dark"}</strong> theme:</div>
+          <div style="display:flex;gap:14px;flex:1;min-height:0">
+            <div class="compact-list col-area-list" style="width:190px;flex:none;height:260px"></div>
+            <div class="col-editor" style="flex:1;display:flex;flex-direction:column;gap:12px"></div>
+          </div>
+          <div style="display:flex;justify-content:flex-end">
+            <button type="button" class="btn col-reset-all">Reset All Colors</button>
+          </div>
+        `;
+
+        const areaList = contentEl.querySelector(".col-area-list") as HTMLDivElement;
+        const editorBox = contentEl.querySelector(".col-editor") as HTMLDivElement;
+
+        const renderColorEditor = () => {
+          const area = COLOR_AREAS[selectedColorIdx];
+          editorBox.innerHTML = `<div class="settings-group-title">${area.label}</div>`;
+
+          const addSwatch = (
+            title: string,
+            key: keyof ThemePalette | null
+          ) => {
+            if (!key) return;
+            const row = document.createElement("div");
+            row.className = "form-row";
+            const currentVal = overrides[key] || basePalette[key];
+            const isDefault = !overrides[key];
+
+            row.innerHTML = `
+              <label class="form-label" style="width:95px">${title}:</label>
+              <input type="color" class="color-picker sw-pick" value="${currentVal}" />
+              <span class="muted-line sw-hex" style="width:72px">${currentVal.toUpperCase()}</span>
+              <label class="cb-label"><input type="checkbox" class="sw-def" ${isDefault ? "checked" : ""} /> Default</label>
+            `;
+            const pick = row.querySelector(".sw-pick") as HTMLInputElement;
+            const hexSpan = row.querySelector(".sw-hex") as HTMLSpanElement;
+            const defCb = row.querySelector(".sw-def") as HTMLInputElement;
+
+            pick.addEventListener("input", () => {
+              const val = pick.value.toUpperCase();
+              overrides[key] = val;
+              hexSpan.textContent = val;
+              defCb.checked = false;
+            });
+
+            defCb.addEventListener("change", () => {
+              if (defCb.checked) {
+                delete overrides[key];
+                const defVal = basePalette[key];
+                pick.value = defVal;
+                hexSpan.textContent = defVal.toUpperCase();
+              } else {
+                overrides[key] = pick.value.toUpperCase();
+              }
+            });
+
+            editorBox.appendChild(row);
+          };
+
+          addSwatch("Foreground", area.fgKey);
+          addSwatch("Background", area.bgKey);
+        };
+
+        const renderAreaList = () => {
+          areaList.innerHTML = "";
+          COLOR_AREAS.forEach((a, idx) => {
+            const item = document.createElement("div");
+            item.className = "compact-list-item";
+            if (idx === selectedColorIdx) item.classList.add("selected");
+            item.textContent = a.label;
+            item.addEventListener("click", () => {
+              selectedColorIdx = idx;
+              renderAreaList();
+              renderColorEditor();
+            });
+            areaList.appendChild(item);
+          });
+        };
+
+        contentEl
+          .querySelector(".col-reset-all")!
+          .addEventListener("click", () => {
+            draft.color_overrides[tid] = {};
+            renderPage();
+          });
+
+        renderAreaList();
+        renderColorEditor();
+      } else if (activePage === "files") {
+        contentEl.innerHTML = `
+          <div class="settings-group">
+            <div class="settings-group-title">Unencrypted Files (.txt)</div>
+            <label class="cb-label">
+              <input type="checkbox" class="fl-enforce" />
+              Enforce encryption when saving .txt files
+            </label>
+            <div class="muted-line">When enabled, saving an unencrypted .txt file will convert and encrypt it as a .sifr file.</div>
+          </div>
+          <div class="settings-group">
+            <div class="settings-group-title">Recent Files</div>
+            <div class="form-row">
+              <label class="form-label" style="width:180px">Number of recent files (1–100):</label>
+              <input type="number" class="text-input fl-recent" min="1" max="100" style="max-width:100px" />
+            </div>
+          </div>
+        `;
+        const enfCb = contentEl.querySelector(".fl-enforce") as HTMLInputElement;
+        enfCb.checked = Boolean(draft.enforce_encryption);
+        enfCb.addEventListener("change", () => {
+          draft.enforce_encryption = enfCb.checked;
+        });
+
+        const recEl = contentEl.querySelector(".fl-recent") as HTMLInputElement;
+        recEl.value = String(draft.recent_files_limit || 20);
+        recEl.addEventListener("change", () => {
+          draft.recent_files_limit = Math.max(
+            1,
+            Math.min(100, parseInt(recEl.value, 10) || 20)
+          );
+        });
+      } else if (activePage === "security") {
+        const hasVerifier = Boolean(draft.master_password_verifier);
+        contentEl.innerHTML = `
+          <div class="settings-group">
+            <div class="settings-group-title">Master Password</div>
+            <label class="cb-label">
+              <input type="checkbox" class="sec-enable" />
+              Enable Master Password
+            </label>
+            <div class="btn-row" style="margin-top:6px">
+              <button type="button" class="btn sec-setpw">${hasVerifier ? "Change Master Password..." : "Set Master Password..."}</button>
+              <span class="muted-line sec-status"></span>
+            </div>
+            <label class="cb-label" style="margin-top:6px">
+              <input type="checkbox" class="sec-auto" />
+              Automatic encrypt &amp; decrypt with Master Password
+            </label>
+          </div>
+          <div class="settings-group">
+            <div class="settings-group-title">Lock Editor</div>
+            <div class="form-row">
+              <label class="form-label" style="width:190px">Auto-lock editor after (minutes):</label>
+              <input type="number" class="text-input sec-autolock" min="0" max="240" style="max-width:100px" />
+              <span class="muted-line">(0 = disabled)</span>
+            </div>
+            <label class="cb-label" style="margin-top:6px">
+              <input type="checkbox" class="sec-matrix" />
+              Show Matrix digital rain animation on lock screen
+            </label>
+          </div>
+        `;
+
+        const enCb = contentEl.querySelector(".sec-enable") as HTMLInputElement;
+        const setPwBtn = contentEl.querySelector(".sec-setpw") as HTMLButtonElement;
+        const statusEl = contentEl.querySelector(".sec-status") as HTMLSpanElement;
+        const autoCb = contentEl.querySelector(".sec-auto") as HTMLInputElement;
+        const autoLockEl = contentEl.querySelector(".sec-autolock") as HTMLInputElement;
+        const matrixCb = contentEl.querySelector(".sec-matrix") as HTMLInputElement;
+
+        const syncMasterUi = () => {
+          const enabled = Boolean(draft.master_password_enabled);
+          enCb.checked = enabled;
+          setPwBtn.disabled = !enabled;
+          autoCb.disabled = !enabled;
+          autoCb.checked = Boolean(draft.auto_encrypt_with_master);
+          if (!enabled) {
+            statusEl.textContent = "Disabled";
+          } else if (!draft.master_password_verifier) {
+            statusEl.textContent = "Not set yet";
+          } else {
+            statusEl.textContent = masterUnlocked ? "Unlocked" : "Configured (Locked)";
+          }
+        };
+
+        enCb.addEventListener("change", async () => {
+          draft.master_password_enabled = enCb.checked;
+          if (enCb.checked && !draft.master_password_verifier) {
+            const dlgRes = await showPasswordDialog({
+              title: "Set Master Password",
+              prompt: "Choose a strong Master Password:",
+              confirm: true,
+              allowUseMaster: false,
+            });
+            if (dlgRes.accepted && dlgRes.password) {
+              const verifier = await invoke<MasterVerifier>(
+                "cmd_set_master_password",
+                { password: dlgRes.password }
+              );
+              draft.master_password_verifier = verifier;
+              masterUnlocked = true;
+            } else {
+              draft.master_password_enabled = false;
+            }
+          }
+          syncMasterUi();
+        });
+
+        setPwBtn.addEventListener("click", async () => {
+          const dlgRes = await showPasswordDialog({
+            title: "Set Master Password",
+            prompt: "Enter and confirm your new Master Password:",
+            confirm: true,
+            allowUseMaster: false,
+          });
+          if (dlgRes.accepted && dlgRes.password) {
+            const verifier = await invoke<MasterVerifier>(
+              "cmd_set_master_password",
+              { password: dlgRes.password }
+            );
+            draft.master_password_verifier = verifier;
+            masterUnlocked = true;
+            syncMasterUi();
+          }
+        });
+
+        autoCb.addEventListener("change", () => {
+          draft.auto_encrypt_with_master = autoCb.checked;
+        });
+
+        autoLockEl.value = String(draft.auto_lock_minutes || 0);
+        autoLockEl.addEventListener("change", () => {
+          draft.auto_lock_minutes = Math.max(
+            0,
+            Math.min(240, parseInt(autoLockEl.value, 10) || 0)
+          );
+        });
+
+        matrixCb.checked = draft.lock_screen_matrix_rain !== false;
+        matrixCb.addEventListener("change", () => {
+          draft.lock_screen_matrix_rain = matrixCb.checked;
+        });
+
+        syncMasterUi();
+      }
+    };
+
+    treeBtns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        activePage = btn.dataset.page as PageId;
+        renderPage();
+      });
+    });
+
+    const finish = (saved: boolean) => {
+      document.removeEventListener("keydown", onKey);
+      backdrop.remove();
+      resolve({
+        saved,
+        settings: saved ? draft : initialSettings,
+        masterUnlocked,
+      });
+    };
+
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        // Ignore if a nested password modal is open
+        if (document.querySelectorAll(".modal-backdrop").length > 1) return;
+        e.preventDefault();
+        finish(false);
+      }
+    };
+    document.addEventListener("keydown", onKey);
+
+    dlg.querySelector(".st-x")!.addEventListener("click", () => finish(false));
+    dlg.querySelector(".st-cancel")!.addEventListener("click", () => finish(false));
+    dlg.querySelector(".st-ok")!.addEventListener("click", () => finish(true));
+
+    renderPage();
+  });
+}

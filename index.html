@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Sifreli Edit</title>
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header id="menubar" class="menubar" role="menubar"></header>
+      <div id="toolbar" class="toolbar" role="toolbar"></div>
+      <div id="tabbar" class="tabbar" role="tablist"></div>
+      <div id="rulerBar" class="ruler-bar hidden">
+        <canvas id="rulerCanvas"></canvas>
+      </div>
+      <main id="editorHost" class="editor-host"></main>
+      <footer id="statusbar" class="statusbar">
+        <span id="statusDoc">New Document</span>
+        <div class="status-right">
+          <span id="statusMaster">Master Password: Disabled</span>
+          <span class="status-sep">|</span>
+          <span id="statusCursor">Ln 1, Col 1  |  0 chars</span>
+        </div>
+      </footer>
+    </div>
+    <div id="lockOverlay" class="lock-overlay hidden"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

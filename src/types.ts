@@ -1,0 +1,93 @@
+import type { EditorState } from "@codemirror/state";
+
+export interface MasterVerifier {
+  kdf: string;
+  salt: string;
+  hash: string;
+  iterations: number;
+  lanes: number;
+  memory_cost: number;
+}
+
+export interface AppSettings {
+  language: string;
+  theme: "dark" | "bright" | string;
+  color_overrides: Record<string, Record<string, string>>;
+  show_toolbar: boolean;
+  toolbar_icon_color: string;
+  scrollbar_width: number;
+  block_cursor: boolean;
+  block_cursor_color: string;
+  block_cursor_transparency: number;
+  master_password_enabled: boolean;
+  master_password_verifier: MasterVerifier | null;
+  auto_encrypt_with_master: boolean;
+  auto_lock_minutes: number;
+  lock_screen_matrix_rain: boolean;
+  enforce_encryption: boolean;
+  reload_files_on_startup: boolean;
+  last_open_files: string[];
+  last_active_file: string | null;
+  recent_files_limit: number;
+  recent_files: string[];
+  print_show_header: boolean;
+  print_show_footer: boolean;
+  print_hide_line_numbers: boolean;
+  print_ignore_text_color: boolean;
+  print_start_page: number;
+  print_margin_left_cm: number;
+  print_margin_right_cm: number;
+  print_margin_top_cm: number;
+  print_margin_bottom_cm: number;
+  show_line_numbers: boolean;
+  show_ruler: boolean;
+  show_cursor_indicator: boolean;
+  editor_font_preset: number;
+  editor_font_zoom: number;
+  zoom_with_ctrl_wheel: boolean;
+  individual_zoom_per_tab: boolean;
+  window_width: number;
+  window_height: number;
+  [extra: string]: unknown;
+}
+
+export type OpenFileResponse =
+  | {
+      status: "ok";
+      path: string;
+      content: string;
+      is_encrypted: boolean;
+      used_master: boolean;
+      mtime: number;
+    }
+  | { status: "need_password"; path: string; master_failed: boolean }
+  | { status: "wrong_password"; path: string }
+  | { status: "corrupted"; path: string; message: string }
+  | { status: "error"; path: string; message: string };
+
+export interface TabDoc {
+  id: string;
+  untitledNumber: number;
+  filePath: string | null;
+  isEncrypted: boolean;
+  isModified: boolean;
+  mtime: number;
+  fontZoom: number;
+  editorState: EditorState;
+  customTitle?: string;
+}
+
+export const EDITOR_FONT_PRESETS: Array<[string, number]> = [
+  ["Consolas", 11],
+  ["Lucida Console", 11],
+  ["Calibri", 9],
+  ["Verdana", 8],
+  ["Times New Roman", 11],
+  ["Georgia", 9],
+];
+
+export const MONOSPACE_FONTS = new Set([
+  "Consolas",
+  "Lucida Console",
+  "Courier New",
+]);

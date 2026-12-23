@@ -1,0 +1,2038 @@
+import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { showAboutDialog } from "./dialogs/aboutDialog";
+import { showMessageDialog, showUnsavedDialog } from "./dialogs/confirmDialog";
+import { FindInFilesPanel } from "./dialogs/findInFilesDialog";
+import { FindReplacePanel } from "./dialogs/findReplaceDialog";
+import { showGoToLineDialog } from "./dialogs/goToLineDialog";
+import { showMarkerListDialog } from "./dialogs/markerListDialog";
+import { showPasswordDialog } from "./dialogs/passwordDialog";
+import { showRecentFilesDialog } from "./dialogs/recentFilesDialog";
+import { showSettingsDialog } from "./dialogs/settingsDialog";
+import { showWindowsDialog } from "./dialogs/windowsDialog";
+import { SifreliEditor } from "./editor";
+import { buildKeyboardMapText } from "./keyboardMap";
+import { LockScreen } from "./lockScreen";
+import { printDocument } from "./print";
+import "./styles.css";
+import { applyThemeToDocument } from "./themes";
+import { ToastBanner } from "./toast";
+import { AppToolbar } from "./toolbar";
+import {
+  EDITOR_FONT_PRESETS,
+  MONOSPACE_FONTS,
+  type AppSettings,
+  type OpenFileResponse,
+  type TabDoc,
+} from "./types";
+
+const FILE_EXTENSION = ".sifr";
+
+function basename(filePath: string): string {
+  const normalized = filePath.replace(/\\/g, "/");
+  const idx = normalized.lastIndexOf("/");
+  return idx >= 0 ? normalized.slice(idx + 1) : normalized;
+}
+
+function dirname(filePath: string): string {
+  const idx = Math.max(filePath.lastIndexOf("\\"), filePath.lastIndexOf("/"));
+  return idx >= 0 ? filePath.slice(0, idx) : "";
+}
+
+function withSifrExt(filePath: string): string {
+  if (filePath.toLowerCase().endsWith(FILE_EXTENSION)) return filePath;
+  const dot = filePath.lastIndexOf(".");
+  const sep = Math.max(filePath.lastIndexOf("\\"), filePath.lastIndexOf("/"));
+  if (dot > sep) {
+    return filePath.slice(0, dot) + FILE_EXTENSION;
+  }
+  return filePath + FILE_EXTENSION;
+}
+
+class SifreliApp {
+  private settings!: AppSettings;
+  private editor!: SifreliEditor;
+  private toast!: ToastBanner;
+  private tabs: TabDoc[] = [];
+  private activeTabId: string | null = null;
+  private untitledCounter = 0;
+  private masterUnlocked = false;
+  private isClosingConfirmed = false;
+  private suppressingDirty = false;
+  private openMenuId: string | null = null;
+
+  // Phase 3 Search state & panels
+  private lastSearchQuery = "";
+  private lastSearchReplacement = "";
+  private lastSearchCase = false;
+  private lastSearchWholeWord = false;
+  private lastSearchWrap = true;
+  private findReplacePanel!: FindReplacePanel;
+  private findInFilesPanel!: FindInFilesPanel;
+
+  // Phase 4 UI components & auto-lock
+  private toolbar!: AppToolbar;
+  private lockScreen!: LockScreen;
+  private lastActivityMs = Date.now();
+
+  private menubarEl = document.getElementById("menubar")!;
+  private toolbarEl = document.getElementById("toolbar")!;
+  private tabbarEl = document.getElementById("tabbar")!;
+  private rulerBarEl = document.getElementById("rulerBar")!;
+  private rulerCanvas = document.getElementById("rulerCanvas") as HTMLCanvasElement;
+  private editorHostEl = document.getElementById("editorHost")!;
+  private statusDocEl = document.getElementById("statusDoc")!;
+  private statusMasterEl = document.getElementById("statusMaster")!;
+  private statusCursorEl = document.getElementById("statusCursor")!;
+  private lockOverlayEl = document.getElementById("lockOverlay")!;
+
+  async init(): Promise<void> {
+    this.toast = new ToastBanner(document.getElementById("app")!);
+    this.settings = await invoke<AppSettings>("cmd_load_settings");
+    applyThemeToDocument(this.settings);
+
+    const [fontFamily, baseSize] = this.currentFont();
+    this.editor = new SifreliEditor(
+      this.editorHostEl,
+      "",
+      {
+        showLineNumbers: this.settings.show_line_numbers,
+        showCursorIndicator: Boolean(this.settings.show_cursor_indicator),
+        fontFamily,
+        fontSizePt: baseSize,
+      },
+      {
+        onDocChanged: () => this.onActiveDocChanged(),
+        onCursorChanged: (line, col, chars) => {
+          this.statusCursorEl.textContent = `Ln ${line}, Col ${col}  |  ${chars} chars`;
+          this.updateRulerAndIndicator();
+        },
+      }
+    );
+
+    this.editor.setBlockCursor(Boolean(this.settings.block_cursor));
+
+    this.toolbar = new AppToolbar(this.toolbarEl, {
+      onNew: () => this.newTab(),
+      onOpen: () => void this.openFilePicker(),
+      onSave: () => {
+        const cur = this.activeTab();
+        if (cur) void this.saveTab(cur, false);
+      },
+      onSaveAll: () => void this.saveAll(),
+      onPrint: () => void this.printActiveTab(),
+      onCut: () => void this.editor.cut(),
+      onCopy: () => void this.editor.copy(),
+      onPaste: () => void this.editor.paste(),
+      onUndo: () => this.editor.undo(),
+      onRedo: () => this.editor.redo(),
+      onFind: () => this.showFindDialog(false),
+      onReplace: () => this.showFindDialog(true),
+      onSettings: () => void this.openSettings(),
+      onLock: () => void this.lockEditor(),
+    });
+    this.toolbar.setVisible(this.settings.show_toolbar !== false);
+
+    this.lockScreen = new LockScreen(this.lockOverlayEl, () => {
+      this.masterUnlocked = true;
+      this.lastActivityMs = Date.now();
+      this.updateStatusBar();
+      this.editor.focus();
+    });
+
+    this.editor.view.scrollDOM.addEventListener("scroll", () => {
+      this.updateRulerAndIndicator();
+    });
+    window.addEventListener("resize", () => this.updateRulerAndIndicator());
+    this.setupWheelZoom();
+    this.setupAutoLockTimer();
+
+    this.findReplacePanel = new FindReplacePanel({
+      getTabCount: () => this.tabs.length,
+      onSyncState: (st) => {
+        this.lastSearchQuery = st.query;
+        this.lastSearchReplacement = st.replacement;
+        this.lastSearchCase = st.caseSensitive;
+        this.lastSearchWholeWord = st.wholeWord;
+        this.lastSearchWrap = st.wrap;
+      },
+      onFindNext: () => this.findInCurrentTab(false),
+      onFindPrev: () => this.findInCurrentTab(true),
+      onReplace: (rep) => this.replaceCurrentMatch(rep),
+      onReplaceAll: (rep) => this.replaceAllMatches(rep),
+      onReplaceAllOpenFiles: (rep) => this.replaceAllInOpenFiles(rep),
+    });
+
+    this.findInFilesPanel = new FindInFilesPanel({
+      getOpenTabs: () =>
+        this.tabs.map((t) => ({
+          id: t.id,
+          name: this.tabName(t),
+          text:
+            t.id === this.activeTabId
+              ? this.editor.getText()
+              : t.editorState.doc.toString(),
+        })),
+      onActivateTabLocation: (tabId, line, col, length) => {
+        this.activateTab(tabId);
+        this.editor.jumpToLocation(line, col, length);
+      },
+      onOpenFileLocation: async (filePath, line, col, length) => {
+        await this.openFilePath(filePath);
+        this.editor.jumpToLocation(line, col, length);
+      },
+    });
+
+    this.buildMenuBar();
+    this.setupGlobalShortcuts();
+    this.setupDragDrop();
+    this.setupWindowClose();
+
+    this.newTab();
+    await this.promptMasterOnStartup();
+    await this.reloadFilesOnStartup();
+
+    const cliFiles = await invoke<string[]>("cmd_get_cli_files");
+    for (const p of cliFiles) {
+      await this.openFilePath(p);
+    }
+    this.applyEditorFont();
+    this.updateStatusBar();
+    this.updateRulerAndIndicator();
+  }
+
+  private currentFont(tabOverride?: TabDoc | null): [string, number] {
+    const idx =
+      this.settings.editor_font_preset >= 0 &&
+      this.settings.editor_font_preset < EDITOR_FONT_PRESETS.length
+        ? this.settings.editor_font_preset
+        : 0;
+    const [fam, base] = EDITOR_FONT_PRESETS[idx];
+    const tab = tabOverride ?? this.activeTab();
+    const zoom = this.settings.individual_zoom_per_tab
+      ? tab?.fontZoom ?? 0
+      : this.settings.editor_font_zoom || 0;
+    const size = Math.max(6, Math.min(72, base + zoom));
+    return [fam, size];
+  }
+
+  private isCurrentFontMonospace(): boolean {
+    const [fam] = this.currentFont();
+    return MONOSPACE_FONTS.has(fam);
+  }
+
+  private applyEditorFont(): void {
+    const [fam, size] = this.currentFont();
+    this.editor.setFont(fam, size);
+    this.updateRulerAndIndicator();
+  }
+
+  private autoMasterActive(): boolean {
+    return Boolean(
+      this.settings.master_password_enabled &&
+        this.settings.auto_encrypt_with_master &&
+        this.masterUnlocked
+    );
+  }
+
+  private activeTab(): TabDoc | null {
+    return this.tabs.find((t) => t.id === this.activeTabId) ?? null;
+  }
+
+  private tabName(tab: TabDoc): string {
+    if (tab.customTitle) return tab.customTitle;
+    return tab.filePath ? basename(tab.filePath) : `Untitled ${tab.untitledNumber}`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Tab Management
+  // ---------------------------------------------------------------------------
+
+  private saveActiveStateToTab(): void {
+    const cur = this.activeTab();
+    if (cur) {
+      cur.editorState = this.editor.getState();
+    }
+  }
+
+  public newTab(): TabDoc {
+    this.saveActiveStateToTab();
+    this.untitledCounter += 1;
+    const id = `tab-${Date.now()}-${this.untitledCounter}`;
+    const tab: TabDoc = {
+      id,
+      untitledNumber: this.untitledCounter,
+      filePath: null,
+      isEncrypted: false,
+      isModified: false,
+      mtime: 0,
+      fontZoom: this.settings.editor_font_zoom || 0,
+      editorState: this.editor.createState(""),
+    };
+    this.tabs.push(tab);
+    this.activateTab(tab.id);
+    return tab;
+  }
+
+  public activateTab(tabId: string): void {
+    if (this.activeTabId === tabId) return;
+    this.saveActiveStateToTab();
+    const tab = this.tabs.find((t) => t.id === tabId);
+    if (!tab) return;
+    this.activeTabId = tab.id;
+    this.suppressingDirty = true;
+    this.editor.setState(tab.editorState);
+    this.suppressingDirty = false;
+    this.renderTabs();
+    this.applyEditorFont();
+    this.updateWindowTitle();
+    this.updateStatusBar();
+    this.editor.focus();
+  }
+
+  private onActiveDocChanged(): void {
+    if (this.suppressingDirty) return;
+    const cur = this.activeTab();
+    if (cur && !cur.isModified) {
+      cur.isModified = true;
+      this.renderTabs();
+      this.updateWindowTitle();
+    }
+  }
+
+  private renderTabs(): void {
+    this.tabbarEl.innerHTML = "";
+    for (const tab of this.tabs) {
+      const btn = document.createElement("div");
+      btn.className = `tab-btn${tab.id === this.activeTabId ? " active" : ""}`;
+      btn.setAttribute("role", "tab");
+      btn.title = tab.filePath ?? this.tabName(tab);
+
+      const prefix = tab.isModified ? "● " : "";
+      const badge = tab.filePath ? (tab.isEncrypted ? "🔒 " : "⚠ ") : "";
+      const label = document.createElement("span");
+      label.textContent = `${prefix}${badge}${this.tabName(tab)}`;
+
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "tab-close";
+      closeBtn.textContent = "×";
+      closeBtn.title = "Close";
+      closeBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        void this.closeTab(tab.id);
+      });
+
+      btn.appendChild(label);
+      btn.appendChild(closeBtn);
+      btn.addEventListener("click", () => this.activateTab(tab.id));
+      btn.addEventListener("auxclick", (e) => {
+        if (e.button === 1) {
+          e.preventDefault();
+          void this.closeTab(tab.id);
+        }
+      });
+      this.tabbarEl.appendChild(btn);
+    }
+  }
+
+  private async updateWindowTitle(): Promise<void> {
+    const tab = this.activeTab();
+    const title = tab
+      ? `${tab.isModified ? "*" : ""}${this.tabName(tab)} — Sifreli Edit`
+      : "Sifreli Edit";
+    document.title = title;
+    try {
+      await getCurrentWindow().setTitle(title);
+    } catch (_) {}
+  }
+
+  private updateStatusBar(): void {
+    const tab = this.activeTab();
+    if (!tab || !tab.filePath) {
+      this.statusDocEl.textContent = "New Document";
+    } else if (tab.isEncrypted) {
+      this.statusDocEl.textContent = "🔒 Encrypted (.sifr)";
+    } else {
+      this.statusDocEl.textContent = "⚠ Unencrypted";
+    }
+
+    const masterEnabled =
+      this.settings.master_password_enabled &&
+      this.settings.auto_encrypt_with_master;
+    this.statusMasterEl.textContent = masterEnabled
+      ? "Master Password: Enabled"
+      : "Master Password: Disabled";
+    this.toolbar?.setLockEnabled(
+      Boolean(
+        this.settings.master_password_enabled &&
+          this.settings.master_password_verifier
+      )
+    );
+  }
+
+  public async closeTab(tabId: string): Promise<boolean> {
+    const idx = this.tabs.findIndex((t) => t.id === tabId);
+    if (idx < 0) return true;
+    const tab = this.tabs[idx];
+
+    if (tab.isModified) {
+      this.activateTab(tab.id);
+      const choice = await showUnsavedDialog(this.tabName(tab));
+      if (choice === "cancel") return false;
+      if (choice === "save") {
+        const saved = await this.saveTab(tab, false);
+        if (!saved) return false;
+      }
+    }
+
+    await invoke("cmd_clear_tab_password", { tabId: tab.id });
+    this.tabs.splice(idx, 1);
+
+    if (this.tabs.length === 0) {
+      this.activeTabId = null;
+      this.newTab();
+    } else if (this.activeTabId === tab.id) {
+      const next = this.tabs[Math.min(idx, this.tabs.length - 1)];
+      this.activeTabId = null;
+      this.activateTab(next.id);
+    } else {
+      this.renderTabs();
+    }
+    return true;
+  }
+
+  public async closeAllTabs(): Promise<boolean> {
+    while (this.tabs.length > 0) {
+      const tab = this.tabs[0];
+      if (tab.isModified) {
+        this.activateTab(tab.id);
+        const choice = await showUnsavedDialog(this.tabName(tab));
+        if (choice === "cancel") return false;
+        if (choice === "save") {
+          const saved = await this.saveTab(tab, false);
+          if (!saved) return false;
+        }
+      }
+      await invoke("cmd_clear_tab_password", { tabId: tab.id });
+      this.tabs.shift();
+    }
+    this.activeTabId = null;
+    this.newTab();
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Master Password & Startup Reload
+  // ---------------------------------------------------------------------------
+
+  private async promptMasterOnStartup(): Promise<void> {
+    if (
+      !this.settings.master_password_enabled ||
+      !this.settings.master_password_verifier
+    ) {
+      return;
+    }
+    while (true) {
+      const res = await showPasswordDialog({
+        title: "Unlock Sifreli — Master Password",
+        prompt: "Enter your Master Password to unlock Sifreli:",
+        confirm: false,
+        allowUseMaster: false,
+      });
+      if (!res.accepted) {
+        this.masterUnlocked = false;
+        break;
+      }
+      const ok = await invoke<boolean>("cmd_unlock_master", {
+        password: res.password,
+      });
+      if (ok) {
+        this.masterUnlocked = true;
+        break;
+      }
+      await showMessageDialog(
+        "Error",
+        "Incorrect Master Password. Please try again."
+      );
+    }
+    this.updateStatusBar();
+  }
+
+  private async reloadFilesOnStartup(): Promise<void> {
+    if (!this.settings.reload_files_on_startup) return;
+    const rawPaths = this.settings.last_open_files || [];
+    if (rawPaths.length === 0) return;
+
+    const existing = await invoke<string[]>("cmd_filter_existing_files", {
+      paths: rawPaths,
+    });
+    let activeToFocus: string | null = null;
+    const wantedActive = this.settings.last_active_file?.toLowerCase() ?? null;
+
+    for (const p of existing) {
+      const tab = await this.openFilePath(p);
+      if (tab && wantedActive && p.toLowerCase() === wantedActive) {
+        activeToFocus = tab.id;
+      }
+    }
+    if (activeToFocus) {
+      this.activateTab(activeToFocus);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Open / Save / Save All / Recent Files
+  // ---------------------------------------------------------------------------
+
+  public async openFilePicker(): Promise<void> {
+    const selected = await openDialog({
+      title: "Open File",
+      multiple: true,
+      filters: [
+        { name: "Encrypted Text (*.sifr)", extensions: ["sifr"] },
+        { name: "Text Files (*.txt)", extensions: ["txt"] },
+        { name: "All Files", extensions: ["*"] },
+      ],
+    });
+    if (!selected) return;
+    const paths = Array.isArray(selected) ? selected : [selected];
+    for (const p of paths) {
+      await this.openFilePath(p);
+    }
+  }
+
+  public async openFilePath(filePath: string): Promise<TabDoc | null> {
+    const existing = this.tabs.find(
+      (t) => t.filePath && t.filePath.toLowerCase() === filePath.toLowerCase()
+    );
+    if (existing) {
+      this.activateTab(existing.id);
+      await this.recordRecentFile(filePath);
+      return existing;
+    }
+
+    const tempTabId = `open-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    let resp = await invoke<OpenFileResponse>("cmd_open_file", {
+      tabId: tempTabId,
+      path: filePath,
+      password: null,
+    });
+
+    let masterFailed = false;
+    while (resp.status === "need_password" || resp.status === "wrong_password") {
+      if (resp.status === "need_password") {
+        masterFailed = resp.master_failed;
+      } else {
+        await showMessageDialog(
+          "Decryption Failed",
+          `Could not decrypt '${basename(filePath)}'.\n\nThe password is incorrect or the file has been tampered with.`
+        );
+      }
+      const prompt = masterFailed
+        ? `The Master Password could not decrypt '${basename(filePath)}'.\nEnter the file's password:`
+        : `Enter the password to decrypt '${basename(filePath)}':`;
+      const dlg = await showPasswordDialog({
+        title: "Enter Password",
+        prompt,
+        confirm: false,
+        allowUseMaster: false,
+      });
+      if (!dlg.accepted) return null;
+
+      resp = await invoke<OpenFileResponse>("cmd_open_file", {
+        tabId: tempTabId,
+        path: filePath,
+        password: dlg.password,
+      });
+    }
+
+    if (resp.status === "corrupted") {
+      await showMessageDialog(
+        "Decryption Failed",
+        `Could not open '${basename(filePath)}'.\n\n${resp.message}`
+      );
+      return null;
+    }
+    if (resp.status === "error") {
+      await showMessageDialog(
+        "Error",
+        `Could not read file '${basename(filePath)}':\n${resp.message}`
+      );
+      return null;
+    }
+
+    // Reuse pristine empty untitled tab if available
+    const cur = this.activeTab();
+    let tab: TabDoc;
+    if (cur && !cur.filePath && !cur.isModified && this.editor.getText() === "") {
+      // Transfer tab id to match stored Rust session password key
+      cur.id = tempTabId;
+      this.activeTabId = tempTabId;
+      tab = cur;
+    } else {
+      this.saveActiveStateToTab();
+      this.untitledCounter += 1;
+      tab = {
+        id: tempTabId,
+        untitledNumber: this.untitledCounter,
+        filePath: null,
+        isEncrypted: false,
+        isModified: false,
+        mtime: 0,
+        fontZoom: this.settings.editor_font_zoom || 0,
+        editorState: this.editor.createState(""),
+      };
+      this.tabs.push(tab);
+    }
+
+    tab.filePath = resp.path;
+    tab.isEncrypted = resp.is_encrypted;
+    tab.isModified = false;
+    tab.mtime = resp.mtime;
+    tab.editorState = this.editor.createState(resp.content);
+
+    this.activeTabId = tab.id;
+    this.suppressingDirty = true;
+    this.editor.setState(tab.editorState);
+    this.suppressingDirty = false;
+    this.renderTabs();
+    this.updateWindowTitle();
+    this.updateStatusBar();
+    await this.recordRecentFile(resp.path);
+
+    if (!resp.is_encrypted) {
+      this.toast.show("This file is not encrypted.", "warning", 4200);
+    }
+    return tab;
+  }
+
+  public async saveTab(tab: TabDoc, forceSaveAs: boolean): Promise<boolean> {
+    this.saveActiveStateToTab();
+    const enforce = Boolean(this.settings.enforce_encryption);
+    const isFirstSave = tab.filePath === null;
+    const convertingUnenc = tab.filePath !== null && !tab.isEncrypted && enforce;
+
+    let targetPath = tab.filePath;
+    const needPathDialog = forceSaveAs || isFirstSave || convertingUnenc;
+
+    if (needPathDialog) {
+      const defaultPath =
+        convertingUnenc && tab.filePath
+          ? withSifrExt(tab.filePath)
+          : tab.filePath ?? `${this.tabName(tab)}${FILE_EXTENSION}`;
+      const filters = enforce
+        ? [{ name: "Encrypted Text (*.sifr)", extensions: ["sifr"] }]
+        : [
+            { name: "Encrypted Text (*.sifr)", extensions: ["sifr"] },
+            { name: "Text Files (*.txt)", extensions: ["txt"] },
+            { name: "All Files", extensions: ["*"] },
+          ];
+      const chosen = await saveDialog({
+        title: forceSaveAs ? "Save File As" : "Save File",
+        defaultPath,
+        filters,
+      });
+      if (!chosen) return false;
+      targetPath = enforce ? withSifrExt(chosen) : chosen;
+    }
+
+    if (!targetPath) return false;
+
+    const saveEncrypted = enforce
+      ? true
+      : needPathDialog
+        ? targetPath.toLowerCase().endsWith(FILE_EXTENSION)
+        : tab.isEncrypted;
+
+    const content =
+      tab.id === this.activeTabId
+        ? this.editor.getText()
+        : tab.editorState.doc.toString();
+
+    let explicitPassword: string | null = null;
+    let useMaster = false;
+    let useSessionPassword = false;
+    let usedAutoMaster = false;
+
+    if (saveEncrypted) {
+      const hasSession = await invoke<boolean>("cmd_has_tab_password", {
+        tabId: tab.id,
+      });
+      if (!forceSaveAs && this.autoMasterActive()) {
+        if (!isFirstSave && !convertingUnenc && hasSession) {
+          useSessionPassword = true;
+        } else {
+          useMaster = true;
+          usedAutoMaster = true;
+        }
+      } else if (!forceSaveAs && !isFirstSave && !convertingUnenc && hasSession) {
+        useSessionPassword = true;
+      } else {
+        const dlg = await showPasswordDialog({
+          title: "Set Encryption Password",
+          prompt: "Enter and confirm a password to encrypt this file:",
+          confirm: true,
+          allowUseMaster: this.masterUnlocked,
+        });
+        if (!dlg.accepted) return false;
+        if (dlg.useMaster) {
+          useMaster = true;
+          usedAutoMaster = true;
+        } else {
+          explicitPassword = dlg.password;
+        }
+      }
+    }
+
+    try {
+      const mtime = await invoke<number>("cmd_save_file", {
+        tabId: tab.id,
+        path: targetPath,
+        content,
+        encrypted: saveEncrypted,
+        password: explicitPassword,
+        useMaster,
+        useSessionPassword,
+      });
+      tab.filePath = targetPath;
+      tab.isEncrypted = saveEncrypted;
+      tab.isModified = false;
+      tab.mtime = mtime;
+      this.renderTabs();
+      this.updateWindowTitle();
+      this.updateStatusBar();
+      await this.recordRecentFile(targetPath);
+
+      if (usedAutoMaster && (isFirstSave || convertingUnenc)) {
+        this.toast.show("Saved, using master password", "success");
+      } else if (convertingUnenc) {
+        this.toast.show("File encrypted and saved as .sifr", "success");
+      }
+      return true;
+    } catch (err) {
+      await showMessageDialog(
+        "Error",
+        `Could not save file '${basename(targetPath)}':\n${String(err)}`
+      );
+      return false;
+    }
+  }
+
+  public async saveAll(): Promise<void> {
+    let saved = 0;
+    let skipped = 0;
+    for (const tab of [...this.tabs]) {
+      if (!tab.isModified) continue;
+      if (!tab.filePath && !this.autoMasterActive()) {
+        skipped++;
+        continue;
+      }
+      const ok = await this.saveTab(tab, false);
+      if (ok) saved++;
+      else skipped++;
+    }
+    if (saved > 0 && skipped > 0) {
+      this.toast.show(
+        `Saved ${saved} file(s) (${skipped} skipped — use Save As... to set a password).`,
+        "info",
+        4200
+      );
+    } else if (saved > 0) {
+      this.toast.show(`Saved ${saved} file(s).`, "success");
+    } else if (skipped > 0) {
+      this.toast.show(
+        `No files saved (${skipped} new file(s) require Save As...).`,
+        "warning",
+        4200
+      );
+    } else {
+      this.toast.show("All open files are already saved.", "info", 2400);
+    }
+  }
+
+  public async saveAndExit(): Promise<void> {
+    for (const tab of [...this.tabs]) {
+      if (tab.isModified) {
+        this.activateTab(tab.id);
+        const ok = await this.saveTab(tab, false);
+        if (!ok) return;
+      }
+    }
+    await this.requestAppExit();
+  }
+
+  private async recordRecentFile(filePath: string): Promise<void> {
+    const limit = Math.max(1, this.settings.recent_files_limit || 20);
+    const list = (this.settings.recent_files || []).filter(
+      (p) => p.toLowerCase() !== filePath.toLowerCase()
+    );
+    list.unshift(filePath);
+    this.settings.recent_files = list.slice(0, limit);
+    await invoke("cmd_save_settings", { newSettings: this.settings });
+  }
+
+  private async openMoreRecentFiles(): Promise<void> {
+    const limit = Math.max(1, this.settings.recent_files_limit || 20);
+    const list = (this.settings.recent_files || []).slice(0, limit);
+    const res = await showRecentFilesDialog(list);
+    if (res.removedMissing.size > 0) {
+      this.settings.recent_files = (this.settings.recent_files || []).filter(
+        (p) => !res.removedMissing.has(p.toLowerCase())
+      );
+      await invoke("cmd_save_settings", { newSettings: this.settings });
+    }
+    if (res.selectedFile) {
+      await this.openFilePath(res.selectedFile);
+    }
+  }
+
+  private async persistSessionOnClose(): Promise<void> {
+    if (this.settings.reload_files_on_startup) {
+      const seen = new Set<string>();
+      const openFiles: string[] = [];
+      for (const tab of this.tabs) {
+        if (tab.filePath && !seen.has(tab.filePath.toLowerCase())) {
+          seen.add(tab.filePath.toLowerCase());
+          openFiles.push(tab.filePath);
+        }
+      }
+      const cur = this.activeTab();
+      this.settings.last_open_files = openFiles;
+      this.settings.last_active_file = cur?.filePath ?? null;
+    } else {
+      this.settings.last_open_files = [];
+      this.settings.last_active_file = null;
+    }
+    await invoke("cmd_save_settings", { newSettings: this.settings });
+  }
+
+  private async requestAppExit(): Promise<void> {
+    if (this.lockScreen?.isLocked()) {
+      const hasUnsaved = this.tabs.some((t) => t.isModified);
+      if (hasUnsaved) {
+        return;
+      }
+      await this.persistSessionOnClose();
+      this.isClosingConfirmed = true;
+      await invoke("cmd_exit_app");
+      return;
+    }
+    for (const tab of [...this.tabs]) {
+      if (tab.isModified) {
+        this.activateTab(tab.id);
+        const choice = await showUnsavedDialog(this.tabName(tab));
+        if (choice === "cancel") return;
+        if (choice === "save") {
+          const ok = await this.saveTab(tab, false);
+          if (!ok) return;
+        }
+      }
+    }
+    await this.persistSessionOnClose();
+    this.isClosingConfirmed = true;
+    await invoke("cmd_exit_app");
+  }
+
+  // ---------------------------------------------------------------------------
+  // Custom HTML Menu Bar (Phase 2: File menu complete; other menus expand in Phases 3–4)
+  // ---------------------------------------------------------------------------
+
+  private closeAllMenus(): void {
+    this.openMenuId = null;
+    this.menubarEl
+      .querySelectorAll(".menu-top.open")
+      .forEach((el) => el.classList.remove("open"));
+  }
+
+  private buildMenuBar(): void {
+    this.menubarEl.innerHTML = "";
+
+    const fileTop = document.createElement("div");
+    fileTop.className = "menu-top";
+    const fileBtn = document.createElement("button");
+    fileBtn.type = "button";
+    fileBtn.className = "menu-trigger";
+    fileBtn.textContent = "File";
+    const fileDrop = document.createElement("div");
+    fileDrop.className = "menu-dropdown";
+
+    const rebuildFileDrop = () => {
+      fileDrop.innerHTML = "";
+      const addItem = (
+        label: string,
+        shortcut: string,
+        onClick: () => void,
+        disabled = false
+      ) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "menu-item";
+        b.disabled = disabled;
+        b.innerHTML = `<span>${label}</span><span class="menu-shortcut">${shortcut}</span>`;
+        b.addEventListener("click", () => {
+          this.closeAllMenus();
+          onClick();
+        });
+        fileDrop.appendChild(b);
+      };
+      const addSep = () => {
+        const s = document.createElement("div");
+        s.className = "menu-sep";
+        fileDrop.appendChild(s);
+      };
+
+      addItem("New", "Ctrl+N", () => this.newTab());
+      addItem("Open...", "Ctrl+O", () => void this.openFilePicker());
+      addItem("Close", "Ctrl+W", () => {
+        const cur = this.activeTab();
+        if (cur) void this.closeTab(cur.id);
+      });
+      addItem("Close All", "", () => void this.closeAllTabs());
+      addSep();
+      addItem("Save", "Ctrl+S", () => {
+        const cur = this.activeTab();
+        if (cur) void this.saveTab(cur, false);
+      });
+      addItem("Save All", "Ctrl+Alt+S", () => void this.saveAll());
+      addItem("Save As...", "Ctrl+Shift+S", () => {
+        const cur = this.activeTab();
+        if (cur) void this.saveTab(cur, true);
+      });
+      addSep();
+      addItem("Print...", "Ctrl+P", () => void this.printActiveTab());
+      addSep();
+
+      // Recent Files submenu
+      const recentSub = document.createElement("div");
+      recentSub.className = "menu-sub";
+      const recentTrigger = document.createElement("button");
+      recentTrigger.type = "button";
+      recentTrigger.className = "menu-item";
+      recentTrigger.innerHTML = `<span>Recent Files</span><span class="menu-shortcut">▸</span>`;
+      const recentDrop = document.createElement("div");
+      recentDrop.className = "menu-dropdown";
+
+      const limit = Math.max(1, this.settings.recent_files_limit || 20);
+      const recent = (this.settings.recent_files || []).slice(0, limit);
+      const keys = "1234567890abcdefghijklmnopqrstuvwxyz";
+      if (recent.length === 0) {
+        const empty = document.createElement("button");
+        empty.type = "button";
+        empty.className = "menu-item";
+        empty.disabled = true;
+        empty.textContent = "(Empty)";
+        recentDrop.appendChild(empty);
+      } else {
+        recent.forEach((p, idx) => {
+          const prefix = idx < keys.length ? `${keys[idx]} ` : "";
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "menu-item";
+          const span = document.createElement("span");
+          span.className = "menu-sub-item-path";
+          span.textContent = `${prefix}${p}`;
+          b.appendChild(span);
+          b.addEventListener("click", () => {
+            this.closeAllMenus();
+            void this.openFilePath(p);
+          });
+          recentDrop.appendChild(b);
+        });
+      }
+
+      const rSep = document.createElement("div");
+      rSep.className = "menu-sep";
+      recentDrop.appendChild(rSep);
+
+      const clearBtn = document.createElement("button");
+      clearBtn.type = "button";
+      clearBtn.className = "menu-item";
+      clearBtn.disabled = recent.length === 0;
+      clearBtn.textContent = "Clear Recent Files List";
+      clearBtn.addEventListener("click", async () => {
+        this.closeAllMenus();
+        this.settings.recent_files = [];
+        await invoke("cmd_save_settings", { newSettings: this.settings });
+      });
+      recentDrop.appendChild(clearBtn);
+
+      const moreBtn = document.createElement("button");
+      moreBtn.type = "button";
+      moreBtn.className = "menu-item";
+      moreBtn.disabled = recent.length === 0;
+      moreBtn.textContent = "More Recent Files...";
+      moreBtn.addEventListener("click", () => {
+        this.closeAllMenus();
+        void this.openMoreRecentFiles();
+      });
+      recentDrop.appendChild(moreBtn);
+
+      recentSub.appendChild(recentTrigger);
+      recentSub.appendChild(recentDrop);
+      fileDrop.appendChild(recentSub);
+
+      addSep();
+      addItem("Save & Exit", "", () => void this.saveAndExit());
+      addItem("Exit", "Ctrl+Q", () => void this.requestAppExit());
+    };
+
+    const openFileMenu = () => {
+      this.closeAllMenus();
+      rebuildFileDrop();
+      fileTop.classList.add("open");
+      this.openMenuId = "file";
+    };
+
+    fileBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (this.openMenuId === "file") {
+        this.closeAllMenus();
+      } else {
+        openFileMenu();
+      }
+    });
+
+    fileBtn.addEventListener("mouseenter", () => {
+      if (this.openMenuId !== null && this.openMenuId !== "file") {
+        openFileMenu();
+      }
+    });
+
+    fileTop.appendChild(fileBtn);
+    fileTop.appendChild(fileDrop);
+    this.menubarEl.appendChild(fileTop);
+
+    // Helper to add a top-level menu
+    const addTopMenu = (
+      id: string,
+      label: string,
+      rebuild: (drop: HTMLDivElement) => void
+    ) => {
+      const top = document.createElement("div");
+      top.className = "menu-top";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "menu-trigger";
+      btn.textContent = label;
+      const drop = document.createElement("div");
+      drop.className = "menu-dropdown";
+
+      const openThisMenu = () => {
+        this.closeAllMenus();
+        rebuild(drop);
+        top.classList.add("open");
+        this.openMenuId = id;
+      };
+
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (this.openMenuId === id) {
+          this.closeAllMenus();
+        } else {
+          openThisMenu();
+        }
+      });
+
+      btn.addEventListener("mouseenter", () => {
+        if (this.openMenuId !== null && this.openMenuId !== id) {
+          openThisMenu();
+        }
+      });
+
+      top.appendChild(btn);
+      top.appendChild(drop);
+      this.menubarEl.appendChild(top);
+    };
+
+    const addMenuItem = (
+      parent: HTMLElement,
+      label: string,
+      shortcut: string,
+      onClick: () => void,
+      disabled = false,
+      checked = false
+    ) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "menu-item";
+      b.disabled = disabled;
+      const left = document.createElement("span");
+      if (checked) {
+        const chk = document.createElement("span");
+        chk.className = "menu-check";
+        chk.textContent = "✓";
+        left.appendChild(chk);
+      }
+      left.appendChild(document.createTextNode(label));
+      const right = document.createElement("span");
+      right.className = "menu-shortcut";
+      right.textContent = shortcut;
+      b.append(left, right);
+      b.addEventListener("click", () => {
+        this.closeAllMenus();
+        onClick();
+      });
+      parent.appendChild(b);
+    };
+
+    const addMenuSep = (parent: HTMLElement) => {
+      const s = document.createElement("div");
+      s.className = "menu-sep";
+      parent.appendChild(s);
+    };
+
+    const addSubMenu = (
+      parent: HTMLElement,
+      label: string,
+      populate: (subDrop: HTMLDivElement) => void
+    ) => {
+      const sub = document.createElement("div");
+      sub.className = "menu-sub";
+      const trig = document.createElement("button");
+      trig.type = "button";
+      trig.className = "menu-item";
+      trig.innerHTML = `<span>${label}</span><span class="menu-shortcut">▸</span>`;
+      const subDrop = document.createElement("div");
+      subDrop.className = "menu-dropdown";
+      populate(subDrop);
+      sub.append(trig, subDrop);
+      parent.appendChild(sub);
+    };
+
+    // --- Edit menu ---
+    addTopMenu("edit", "Edit", (drop) => {
+      drop.innerHTML = "";
+      addMenuItem(drop, "Undo", "Ctrl+Z", () => this.editor.undo());
+      addMenuItem(drop, "Redo", "Ctrl+Y", () => this.editor.redo());
+      addMenuSep(drop);
+      addMenuItem(drop, "Cut", "Ctrl+X", () => void this.editor.cut());
+      addMenuItem(drop, "Copy", "Ctrl+C", () => void this.editor.copy());
+      addMenuItem(drop, "Paste", "Ctrl+V", () => void this.editor.paste());
+      addMenuSep(drop);
+      addMenuItem(drop, "Select All", "Ctrl+A", () => this.editor.selectAll());
+      addMenuSep(drop);
+
+      addSubMenu(drop, "Convert", (sub) => {
+        addMenuItem(sub, "Upper Case", "Ctrl+U", () =>
+          this.editor.convertSelection("upper")
+        );
+        addMenuItem(sub, "Lower Case", "Ctrl+L", () =>
+          this.editor.convertSelection("lower")
+        );
+        addMenuItem(sub, "Invert Case", "Ctrl+K", () =>
+          this.editor.convertSelection("invert")
+        );
+        addMenuItem(sub, "Capitalize", "Ctrl+Shift+U", () =>
+          this.editor.convertSelection("capitalize")
+        );
+      });
+
+      addSubMenu(drop, "Insert", (sub) => {
+        addMenuItem(sub, "Date", "", () => void this.insertToken("date"));
+        addMenuItem(sub, "Date Long", "", () =>
+          void this.insertToken("date_long")
+        );
+        addMenuItem(sub, "Time", "", () => void this.insertToken("time"));
+        addMenuItem(sub, "Time Long", "", () =>
+          void this.insertToken("time_long")
+        );
+        addMenuSep(sub);
+        addMenuItem(sub, "Filename", "", () =>
+          void this.insertToken("filename")
+        );
+        addMenuItem(sub, "Filepath", "", () =>
+          void this.insertToken("filepath")
+        );
+      });
+
+      addMenuSep(drop);
+      addMenuItem(drop, "Character Count...", "", () =>
+        void this.showCharacterCount()
+      );
+    });
+
+    // --- Search menu ---
+    addTopMenu("search", "Search", (drop) => {
+      drop.innerHTML = "";
+      addMenuItem(drop, "Find...", "Ctrl+F", () =>
+        this.showFindDialog(false)
+      );
+      addMenuItem(drop, "Replace...", "Ctrl+H", () =>
+        this.showFindDialog(true)
+      );
+      addMenuItem(drop, "Find Next", "F3", () =>
+        this.findNextOrPrompt(false)
+      );
+      addMenuItem(drop, "Find Previous", "Shift+F3", () =>
+        this.findNextOrPrompt(true)
+      );
+      addMenuItem(drop, "Find Next Word", "Ctrl+F3", () =>
+        this.findWordUnderCursor(false)
+      );
+      addMenuItem(drop, "Find Previous Word", "Ctrl+Shift+F3", () =>
+        this.findWordUnderCursor(true)
+      );
+      addMenuItem(drop, "Find in Files...", "Ctrl+Shift+F", () =>
+        this.showFindInFiles()
+      );
+      addMenuSep(drop);
+      addMenuItem(drop, "Go to Line...", "Ctrl+G", () =>
+        void this.showGoToLine()
+      );
+      addMenuSep(drop);
+      addSubMenu(drop, "Markers", (sub) => {
+        addMenuItem(sub, "Toggle Marker", "F9", () =>
+          this.editor.toggleMarker()
+        );
+        addMenuItem(sub, "Clear All Markers", "Ctrl+Shift+F9", () =>
+          this.editor.clearAllMarkers()
+        );
+        addMenuItem(sub, "Invert Markers", "", () =>
+          this.editor.invertMarkers()
+        );
+        addMenuSep(sub);
+        addMenuItem(sub, "Next Marker", "F4", () => this.nextMarker());
+        addMenuItem(sub, "Previous Marker", "Shift+F4", () =>
+          this.previousMarker()
+        );
+        addMenuSep(sub);
+        addMenuItem(sub, "Marker List...", "Ctrl+Shift+F11", () =>
+          void this.showMarkerList()
+        );
+      });
+    });
+
+    // --- View menu ---
+    addTopMenu("view", "View", (drop) => {
+      drop.innerHTML = "";
+      addMenuItem(
+        drop,
+        "Line Number",
+        "Ctrl+Shift+L",
+        () => void this.toggleLineNumbers(),
+        false,
+        Boolean(this.settings.show_line_numbers)
+      );
+      const mono = this.isCurrentFontMonospace();
+      addMenuItem(
+        drop,
+        "Ruler",
+        "Alt+Shift+R",
+        () => void this.toggleRuler(),
+        !mono,
+        mono && Boolean(this.settings.show_ruler)
+      );
+      addMenuItem(
+        drop,
+        "Cursor Indicator",
+        "Alt+Shift+C",
+        () => void this.toggleCursorIndicator(),
+        false,
+        Boolean(this.settings.show_cursor_indicator)
+      );
+      addMenuSep(drop);
+
+      addSubMenu(drop, "Editor Font", (sub) => {
+        EDITOR_FONT_PRESETS.forEach(([fam, pt], idx) => {
+          addMenuItem(
+            sub,
+            `${fam} (${pt} pt)`,
+            "",
+            () => void this.selectFontPreset(idx),
+            false,
+            this.settings.editor_font_preset === idx
+          );
+        });
+      });
+
+      addMenuItem(drop, "Larger Font Size", "Ctrl++", () =>
+        void this.adjustZoom(1)
+      );
+      addMenuItem(drop, "Smaller Font Size", "Ctrl+-", () =>
+        void this.adjustZoom(-1)
+      );
+      addMenuItem(drop, "Reset Zoom to 100%", "Ctrl+0", () =>
+        void this.resetZoom()
+      );
+      addMenuSep(drop);
+
+      addMenuItem(
+        drop,
+        "Zoom with Ctrl+Wheel",
+        "",
+        () => void this.toggleWheelZoom(),
+        false,
+        Boolean(this.settings.zoom_with_ctrl_wheel)
+      );
+      addMenuItem(
+        drop,
+        "Individual Zoom Factor for Each Window",
+        "",
+        () => void this.toggleIndividualZoom(),
+        false,
+        Boolean(this.settings.individual_zoom_per_tab)
+      );
+    });
+
+    // --- Tools menu ---
+    addTopMenu("tools", "Tools", (drop) => {
+      drop.innerHTML = "";
+      addMenuItem(drop, "Settings...", "Ctrl+,", () => void this.openSettings());
+      addMenuSep(drop);
+      const canLock = Boolean(
+        this.settings.master_password_enabled &&
+          this.settings.master_password_verifier
+      );
+      addMenuItem(
+        drop,
+        "Lock Editor",
+        "Ctrl+Alt+L",
+        () => void this.lockEditor(),
+        !canLock
+      );
+    });
+
+    // --- Window menu ---
+    addTopMenu("window", "Window", (drop) => {
+      drop.innerHTML = "";
+      addSubMenu(drop, "Sort By", (sub) => {
+        addMenuItem(sub, "Name", "", () => this.sortTabs("name"));
+        addMenuItem(sub, "Path", "", () => this.sortTabs("path"));
+        addMenuItem(sub, "Type", "", () => this.sortTabs("type"));
+        addMenuItem(sub, "Content Length", "", () => this.sortTabs("length"));
+        addMenuItem(sub, "Last modified", "", () => this.sortTabs("modified"));
+      });
+      addMenuItem(drop, "Windows...", "", () => void this.openWindowsDialog());
+      addMenuSep(drop);
+      this.tabs.forEach((tab, idx) => {
+        const dirty = tab.isModified ? "*" : "";
+        const label = `${idx + 1}: ${this.tabName(tab)}${dirty}`;
+        addMenuItem(
+          drop,
+          label,
+          "",
+          () => this.activateTab(tab.id),
+          false,
+          tab.id === this.activeTabId
+        );
+      });
+    });
+
+    // --- Help menu ---
+    addTopMenu("help", "Help", (drop) => {
+      drop.innerHTML = "";
+      addMenuItem(drop, "Online User Manual", "F1", () =>
+        void openUrl("https://sifreliedit.com/manual/")
+      );
+      addMenuItem(drop, "Keyboard Map", "", () => this.openKeyboardMapTab());
+      addMenuSep(drop);
+      addMenuItem(drop, "Check Latest Version", "", () =>
+        void openUrl("https://sifreliedit.com/")
+      );
+      addMenuItem(drop, "About Sifreli...", "", () => void showAboutDialog());
+    });
+
+    document.addEventListener("click", () => this.closeAllMenus());
+  }
+
+  // ---------------------------------------------------------------------------
+  // Phase 3: Edit, Search, Markers & Window Manager Actions
+  // ---------------------------------------------------------------------------
+
+  private async insertToken(
+    kind: "date" | "date_long" | "time" | "time_long" | "filename" | "filepath"
+  ): Promise<void> {
+    const tab = this.activeTab();
+    if (!tab) return;
+    let text = "";
+    if (kind === "filename") {
+      text = this.tabName(tab);
+    } else if (kind === "filepath") {
+      text = tab.filePath ?? this.tabName(tab);
+    } else {
+      text = await invoke<string>("cmd_format_now", { kind });
+    }
+    if (text) {
+      this.editor.insertTextAtCursors(text);
+    }
+  }
+
+  private async showCharacterCount(): Promise<void> {
+    const stats = this.editor.getCharacterStats();
+    const title = stats.isSelection
+      ? "Character Count (Selection)"
+      : "Character Count";
+    const msg =
+      `Unicode characters: ${stats.chars.toLocaleString()}\n` +
+      `UTF-8 bytes: ${stats.utf8Bytes.toLocaleString()}\n` +
+      `Words: ${stats.words.toLocaleString()}\n` +
+      `Lines: ${stats.lines.toLocaleString()}`;
+    await showMessageDialog(title, msg);
+  }
+
+  private showFindDialog(replaceMode: boolean): void {
+    const sel = this.editor.getSelectedText();
+    const query =
+      sel && !sel.includes("\n") ? sel : this.lastSearchQuery;
+    this.findReplacePanel.show(replaceMode, {
+      query,
+      replacement: this.lastSearchReplacement,
+      caseSensitive: this.lastSearchCase,
+      wholeWord: this.lastSearchWholeWord,
+      wrap: this.lastSearchWrap,
+    });
+  }
+
+  private findNextOrPrompt(backward: boolean): void {
+    if (!this.lastSearchQuery) {
+      this.showFindDialog(false);
+      return;
+    }
+    this.findInCurrentTab(backward);
+  }
+
+  private findInCurrentTab(backward: boolean): boolean {
+    if (!this.lastSearchQuery) return false;
+    const found = this.editor.findInView(this.lastSearchQuery, {
+      caseSensitive: this.lastSearchCase,
+      wholeWord: this.lastSearchWholeWord,
+      wrap: this.lastSearchWrap,
+      backward,
+    });
+    if (!found) {
+      this.toast.show(`"${this.lastSearchQuery}" not found.`, "info", 2400);
+    }
+    return found;
+  }
+
+  private findWordUnderCursor(backward: boolean): void {
+    const info = this.editor.getWordUnderCursor();
+    if (!info) return;
+    this.lastSearchQuery = info.word;
+    this.lastSearchWholeWord = true;
+    this.findInCurrentTab(backward);
+  }
+
+  private replaceCurrentMatch(replacement: string): void {
+    if (!this.lastSearchQuery) return;
+    this.editor.replaceCurrentMatch(this.lastSearchQuery, replacement, {
+      caseSensitive: this.lastSearchCase,
+      wholeWord: this.lastSearchWholeWord,
+      wrap: this.lastSearchWrap,
+    });
+  }
+
+  private replaceAllMatches(replacement: string): void {
+    if (!this.lastSearchQuery) return;
+    const count = this.editor.replaceAllInCurrent(
+      this.lastSearchQuery,
+      replacement,
+      {
+        caseSensitive: this.lastSearchCase,
+        wholeWord: this.lastSearchWholeWord,
+      }
+    );
+    if (count > 0) {
+      this.toast.show(`Replaced ${count} occurrence(s).`, "success", 2800);
+    } else {
+      this.toast.show(`"${this.lastSearchQuery}" not found.`, "info", 2400);
+    }
+  }
+
+  private replaceAllInOpenFiles(replacement: string): void {
+    if (!this.lastSearchQuery) return;
+    let total = 0;
+    let filesChanged = 0;
+    for (const tab of this.tabs) {
+      if (tab.id === this.activeTabId) {
+        const count = this.editor.replaceAllInCurrent(
+          this.lastSearchQuery,
+          replacement,
+          {
+            caseSensitive: this.lastSearchCase,
+            wholeWord: this.lastSearchWholeWord,
+          }
+        );
+        if (count > 0) {
+          total += count;
+          filesChanged++;
+        }
+      } else {
+        const res = SifreliEditor.replaceAllInState(
+          tab.editorState,
+          this.lastSearchQuery,
+          replacement,
+          {
+            caseSensitive: this.lastSearchCase,
+            wholeWord: this.lastSearchWholeWord,
+          }
+        );
+        if (res.count > 0) {
+          tab.editorState = res.state;
+          tab.isModified = true;
+          total += res.count;
+          filesChanged++;
+        }
+      }
+    }
+    this.renderTabs();
+    if (total > 0) {
+      this.toast.show(
+        `Replaced ${total} occurrence(s) across ${filesChanged} file(s).`,
+        "success",
+        3500
+      );
+    } else {
+      this.toast.show(`"${this.lastSearchQuery}" not found.`, "info", 2400);
+    }
+  }
+
+  private showFindInFiles(): void {
+    const sel = this.editor.getSelectedText();
+    const initial = sel && !sel.includes("\n") ? sel : this.lastSearchQuery;
+    this.findInFilesPanel.show(initial);
+  }
+
+  private async showGoToLine(): Promise<void> {
+    const cur = this.editor.getCurrentLineNumber();
+    const max = this.editor.getLineCount();
+    const target = await showGoToLineDialog(cur, max);
+    if (target !== null) {
+      this.editor.jumpToLocation(target, 0, 0);
+    }
+  }
+
+  private nextMarker(): void {
+    if (!this.editor.nextMarker()) {
+      this.toast.show("No markers set in this document.", "info", 2400);
+    }
+  }
+
+  private previousMarker(): void {
+    if (!this.editor.previousMarker()) {
+      this.toast.show("No markers set in this document.", "info", 2400);
+    }
+  }
+
+  private async showMarkerList(): Promise<void> {
+    const markers = this.editor.getMarkerLines();
+    if (markers.length === 0) {
+      this.toast.show("No markers set in this document.", "info", 2400);
+      return;
+    }
+    const res = await showMarkerListDialog(markers);
+    if (res.clearAll) {
+      this.editor.clearAllMarkers();
+    } else if (res.selectedLine !== null) {
+      this.editor.jumpToLocation(res.selectedLine, 0, 0);
+    }
+  }
+
+  private sortTabs(
+    mode: "name" | "path" | "type" | "length" | "modified"
+  ): void {
+    if (this.tabs.length <= 1) return;
+    const textLen = (t: TabDoc) =>
+      t.id === this.activeTabId
+        ? this.editor.getText().length
+        : t.editorState.doc.length;
+
+    this.tabs.sort((a, b) => {
+      switch (mode) {
+        case "name":
+          return this.tabName(a)
+            .toLowerCase()
+            .localeCompare(this.tabName(b).toLowerCase());
+        case "path": {
+          const pa = a.filePath ? dirname(a.filePath).toLowerCase() : "";
+          const pb = b.filePath ? dirname(b.filePath).toLowerCase() : "";
+          if ((pa === "") !== (pb === "")) return pa === "" ? 1 : -1;
+          return (
+            pa.localeCompare(pb) ||
+            this.tabName(a)
+              .toLowerCase()
+              .localeCompare(this.tabName(b).toLowerCase())
+          );
+        }
+        case "type": {
+          const ta = a.isEncrypted ? 0 : 1;
+          const tb = b.isEncrypted ? 0 : 1;
+          return (
+            ta - tb ||
+            this.tabName(a)
+              .toLowerCase()
+              .localeCompare(this.tabName(b).toLowerCase())
+          );
+        }
+        case "length":
+          return textLen(a) - textLen(b);
+        case "modified":
+          return a.mtime - b.mtime;
+      }
+    });
+    this.renderTabs();
+  }
+
+  private applyTabOrder(orderedIds: string[]): void {
+    const byId = new Map(this.tabs.map((t) => [t.id, t]));
+    const next: TabDoc[] = [];
+    for (const id of orderedIds) {
+      const t = byId.get(id);
+      if (t) {
+        next.push(t);
+        byId.delete(id);
+      }
+    }
+    for (const t of byId.values()) next.push(t);
+    this.tabs = next;
+    this.renderTabs();
+  }
+
+  private async openWindowsDialog(): Promise<void> {
+    await showWindowsDialog({
+      getRows: () =>
+        this.tabs.map((t) => ({
+          tabId: t.id,
+          name: this.tabName(t),
+          isModified: t.isModified,
+          pathDir: t.filePath ? dirname(t.filePath) : "",
+          isEncrypted: t.isEncrypted,
+          size:
+            t.id === this.activeTabId
+              ? this.editor.getText().length
+              : t.editorState.doc.length,
+          mtime: t.mtime,
+          isActive: t.id === this.activeTabId,
+        })),
+      onActivate: (tabId) => this.activateTab(tabId),
+      onSaveTabs: async (tabIds) => {
+        for (const id of tabIds) {
+          const t = this.tabs.find((x) => x.id === id);
+          if (t && t.isModified) {
+            await this.saveTab(t, false);
+          }
+        }
+      },
+      onCloseTabs: async (tabIds) => {
+        for (const id of tabIds) {
+          const ok = await this.closeTab(id);
+          if (!ok) break;
+        }
+      },
+      onApplyOrder: (orderedIds) => this.applyTabOrder(orderedIds),
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Phase 4: View, Ruler, Cursor Indicator, Settings, Lock Screen & Help
+  // ---------------------------------------------------------------------------
+
+  private async saveSettingsNow(): Promise<void> {
+    await invoke("cmd_save_settings", { newSettings: this.settings });
+  }
+
+  private async toggleLineNumbers(): Promise<void> {
+    this.settings.show_line_numbers = !this.settings.show_line_numbers;
+    this.editor.setLineNumbers(this.settings.show_line_numbers);
+    this.updateRulerAndIndicator();
+    await this.saveSettingsNow();
+  }
+
+  private async toggleRuler(): Promise<void> {
+    if (!this.isCurrentFontMonospace()) return;
+    this.settings.show_ruler = !this.settings.show_ruler;
+    this.updateRulerAndIndicator();
+    await this.saveSettingsNow();
+  }
+
+  private async toggleCursorIndicator(): Promise<void> {
+    this.settings.show_cursor_indicator = !this.settings.show_cursor_indicator;
+    this.editor.setCursorIndicator(this.settings.show_cursor_indicator);
+    this.updateRulerAndIndicator();
+    await this.saveSettingsNow();
+  }
+
+  private async selectFontPreset(idx: number): Promise<void> {
+    this.settings.editor_font_preset = idx;
+    this.applyEditorFont();
+    await this.saveSettingsNow();
+  }
+
+  private async adjustZoom(delta: number): Promise<void> {
+    if (this.settings.individual_zoom_per_tab) {
+      const tab = this.activeTab();
+      if (!tab) return;
+      tab.fontZoom = Math.max(-5, Math.min(36, (tab.fontZoom || 0) + delta));
+      this.applyEditorFont();
+    } else {
+      this.settings.editor_font_zoom = Math.max(
+        -5,
+        Math.min(36, (this.settings.editor_font_zoom || 0) + delta)
+      );
+      this.applyEditorFont();
+      await this.saveSettingsNow();
+    }
+  }
+
+  private async resetZoom(): Promise<void> {
+    if (this.settings.individual_zoom_per_tab) {
+      const tab = this.activeTab();
+      if (tab) tab.fontZoom = 0;
+      this.applyEditorFont();
+    } else {
+      this.settings.editor_font_zoom = 0;
+      this.applyEditorFont();
+      await this.saveSettingsNow();
+    }
+  }
+
+  private async toggleWheelZoom(): Promise<void> {
+    this.settings.zoom_with_ctrl_wheel = !this.settings.zoom_with_ctrl_wheel;
+    await this.saveSettingsNow();
+  }
+
+  private async toggleIndividualZoom(): Promise<void> {
+    this.settings.individual_zoom_per_tab = !this.settings.individual_zoom_per_tab;
+    this.applyEditorFont();
+    await this.saveSettingsNow();
+  }
+
+  private setupWheelZoom(): void {
+    this.editorHostEl.addEventListener(
+      "wheel",
+      (e) => {
+        if (!e.ctrlKey || !this.settings.zoom_with_ctrl_wheel) return;
+        e.preventDefault();
+        void this.adjustZoom(e.deltaY < 0 ? 1 : -1);
+      },
+      { passive: false }
+    );
+  }
+
+  private updateRulerAndIndicator(): void {
+    const showRuler =
+      Boolean(this.settings.show_ruler) && this.isCurrentFontMonospace();
+    this.rulerBarEl.classList.toggle("hidden", !showRuler);
+    if (showRuler) {
+      this.drawRuler();
+    }
+  }
+
+  private drawRuler(): void {
+    const dpr = window.devicePixelRatio || 1;
+    const width = this.rulerBarEl.clientWidth;
+    const height = 22;
+    if (width <= 0) return;
+
+    this.rulerCanvas.width = Math.round(width * dpr);
+    this.rulerCanvas.height = Math.round(height * dpr);
+    const ctx = this.rulerCanvas.getContext("2d");
+    if (!ctx) return;
+
+    ctx.scale(dpr, dpr);
+    const styles = getComputedStyle(document.documentElement);
+    const bg = styles.getPropertyValue("--ruler-bg").trim() || "#1A1D23";
+    const fg = styles.getPropertyValue("--ruler-fg").trim() || "#636D83";
+
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, width, height);
+
+    const gutterW = this.editor.getGutterWidth();
+    const scrollLeft = this.editor.getScrollLeft();
+    const charW = this.editor.getCharWidth();
+    const contentPadLeft = 6;
+    const originX = gutterW + contentPadLeft - scrollLeft;
+    const [fontFamily, fontSizePt] = this.currentFont();
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(gutterW, 0, Math.max(0, width - gutterW), height);
+    ctx.clip();
+
+    ctx.font = `${fontSizePt}pt "${fontFamily}", monospace`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+
+    const firstCol = Math.max(0, Math.floor((gutterW - originX) / charW));
+    const maxCol = Math.ceil((width - originX) / charW) + 2;
+    const curCol0 = this.editor.getCurrentCol() - 1;
+
+    for (let col = firstCol; col <= maxCol; col++) {
+      const x = originX + col * charW;
+      const col1 = col + 1;
+      let ch = "-";
+      if (col1 % 10 === 0) ch = String(Math.floor(col1 / 10) % 10);
+      else if (col1 % 5 === 0) ch = "+";
+
+      if (col === curCol0) {
+        ctx.fillStyle = fg;
+        ctx.fillRect(Math.round(x), 0, Math.ceil(charW), height - 1);
+        ctx.fillStyle = bg;
+      } else {
+        ctx.fillStyle = fg;
+      }
+      ctx.fillText(ch, x + charW / 2, height / 2);
+    }
+
+    ctx.restore();
+  }
+
+  private async openSettings(): Promise<void> {
+    const res = await showSettingsDialog(this.settings, this.masterUnlocked);
+    if (!res.saved) return;
+    this.settings = res.settings;
+    this.masterUnlocked = res.masterUnlocked;
+    await this.saveSettingsNow();
+    applyThemeToDocument(this.settings);
+    this.toolbar.setVisible(this.settings.show_toolbar !== false);
+    this.editor.setBlockCursor(Boolean(this.settings.block_cursor));
+    this.applyEditorFont();
+    this.updateStatusBar();
+    this.updateRulerAndIndicator();
+  }
+
+  private async lockEditor(): Promise<void> {
+    if (
+      !this.settings.master_password_enabled ||
+      !this.settings.master_password_verifier
+    ) {
+      this.toast.show(
+        "Enable Master Password in Settings → Security first.",
+        "warning",
+        3200
+      );
+      return;
+    }
+    this.closeAllMenus();
+    this.findReplacePanel.hide();
+    this.findInFilesPanel.hide();
+    await invoke("cmd_lock_master");
+    this.masterUnlocked = false;
+    this.updateStatusBar();
+    this.lockScreen.lock(
+      this.settings.master_password_verifier,
+      this.settings.lock_screen_matrix_rain !== false
+    );
+  }
+
+  private setupAutoLockTimer(): void {
+    const bump = () => {
+      this.lastActivityMs = Date.now();
+    };
+    window.addEventListener("mousemove", bump, { passive: true });
+    window.addEventListener("mousedown", bump, { passive: true });
+    window.addEventListener("keydown", bump, { passive: true });
+    window.addEventListener("wheel", bump, { passive: true });
+
+    window.setInterval(() => {
+      const mins = Number(this.settings.auto_lock_minutes) || 0;
+      if (mins <= 0) return;
+      if (this.lockScreen.isLocked()) return;
+      if (
+        !this.settings.master_password_enabled ||
+        !this.settings.master_password_verifier
+      ) {
+        return;
+      }
+      if (Date.now() - this.lastActivityMs >= mins * 60_000) {
+        void this.lockEditor();
+      }
+    }, 10_000);
+  }
+
+  private openKeyboardMapTab(): void {
+    const existing = this.tabs.find((t) => t.customTitle === "Keyboard Map");
+    if (existing) {
+      this.activateTab(existing.id);
+      return;
+    }
+    const text = buildKeyboardMapText();
+    const id = `tab-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const tab: TabDoc = {
+      id,
+      untitledNumber: 0,
+      filePath: null,
+      isEncrypted: false,
+      isModified: false,
+      mtime: 0,
+      fontZoom: 0,
+      editorState: this.editor.createState(text),
+      customTitle: "Keyboard Map",
+    };
+    this.tabs.push(tab);
+    this.activateTab(tab.id);
+  }
+
+  private async printActiveTab(): Promise<void> {
+    const tab = this.activeTab();
+    if (!tab) return;
+    const [fontFamily, fontSizePt] = this.currentFont();
+    const styles = getComputedStyle(document.documentElement);
+    const editorTextColor =
+      styles.getPropertyValue("--editor-fg").trim() || "#000000";
+
+    printDocument({
+      title: tab.filePath ?? this.tabName(tab),
+      text: this.editor.getText(),
+      fontFamily,
+      fontSizePt,
+      editorTextColor,
+      settings: this.settings,
+    });
+  }
+
+  private setupGlobalShortcuts(): void {
+    window.addEventListener("keydown", (e) => {
+      if (this.lockScreen?.isLocked()) return;
+      const key = e.key.toLowerCase();
+
+      // Function keys (with or without modifiers)
+      if (e.key === "F1" && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        void openUrl("https://sifreliedit.com/manual/");
+        return;
+      }
+      if (e.key === "F3") {
+        e.preventDefault();
+        if (e.altKey) {
+          this.showFindDialog(false);
+        } else if (e.ctrlKey) {
+          this.findWordUnderCursor(e.shiftKey);
+        } else {
+          this.findNextOrPrompt(e.shiftKey);
+        }
+        return;
+      }
+      if (e.key === "F4" && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        if (e.shiftKey) this.previousMarker();
+        else this.nextMarker();
+        return;
+      }
+      if (e.key === "F9") {
+        e.preventDefault();
+        if (e.ctrlKey && e.shiftKey) {
+          this.editor.clearAllMarkers();
+        } else if (!e.ctrlKey && !e.shiftKey && !e.altKey) {
+          this.editor.toggleMarker();
+        }
+        return;
+      }
+      if (e.key === "F11" && e.ctrlKey && e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        void this.showMarkerList();
+        return;
+      }
+
+      // Alt+Shift View shortcuts
+      if (e.altKey && e.shiftKey && !e.ctrlKey) {
+        if (key === "r") {
+          e.preventDefault();
+          void this.toggleRuler();
+          return;
+        }
+        if (key === "c") {
+          e.preventDefault();
+          void this.toggleCursorIndicator();
+          return;
+        }
+      }
+
+      if (!e.ctrlKey) return;
+      if (key === "n" && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        this.newTab();
+      } else if (key === "o" && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        void this.openFilePicker();
+      } else if (key === "w" && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        const cur = this.activeTab();
+        if (cur) void this.closeTab(cur.id);
+      } else if (key === "s" && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        const cur = this.activeTab();
+        if (cur) void this.saveTab(cur, false);
+      } else if (key === "s" && e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        const cur = this.activeTab();
+        if (cur) void this.saveTab(cur, true);
+      } else if (key === "s" && e.altKey && !e.shiftKey) {
+        e.preventDefault();
+        void this.saveAll();
+      } else if (key === "p" && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        void this.printActiveTab();
+      } else if (key === "q" && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        void this.requestAppExit();
+      } else if (key === "f" && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        this.showFindDialog(false);
+      } else if (key === "f" && e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        this.showFindInFiles();
+      } else if (key === "h" && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        this.showFindDialog(true);
+      } else if (key === "g" && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        void this.showGoToLine();
+      } else if (key === "u" && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        this.editor.convertSelection("upper");
+      } else if (key === "u" && e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        this.editor.convertSelection("capitalize");
+      } else if (key === "l" && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        this.editor.convertSelection("lower");
+      } else if (key === "l" && e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        void this.toggleLineNumbers();
+      } else if (key === "l" && e.altKey && !e.shiftKey) {
+        e.preventDefault();
+        void this.lockEditor();
+      } else if (key === "k" && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        this.editor.convertSelection("invert");
+      } else if (key === "," && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        void this.openSettings();
+      } else if ((key === "+" || key === "=") && !e.altKey) {
+        e.preventDefault();
+        void this.adjustZoom(1);
+      } else if (key === "-" && !e.altKey) {
+        e.preventDefault();
+        void this.adjustZoom(-1);
+      } else if (key === "0" && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        void this.resetZoom();
+      }
+    });
+  }
+
+  private setupDragDrop(): void {
+    void getCurrentWindow().onDragDropEvent((event) => {
+      if (event.payload.type === "drop") {
+        for (const p of event.payload.paths) {
+          void this.openFilePath(p);
+        }
+      }
+    });
+  }
+
+  private setupWindowClose(): void {
+    void getCurrentWindow().onCloseRequested(async (event) => {
+      if (this.isClosingConfirmed) return;
+      event.preventDefault();
+      await this.requestAppExit();
+    });
+  }
+}
+
+const app = new SifreliApp();
+void app.init();

@@ -1,0 +1,782 @@
+import {
+  defaultKeymap,
+  history,
+  historyKeymap,
+  indentWithTab,
+  redo as cmRedo,
+  selectAll as cmSelectAll,
+  undo as cmUndo,
+} from "@codemirror/commands";
+import {
+  Compartment,
+  EditorSelection,
+  EditorState,
+  RangeSet,
+  RangeSetBuilder,
+  StateEffect,
+  StateField,
+  type ChangeSpec,
+  type Extension,
+} from "@codemirror/state";
+import {
+  crosshairCursor,
+  drawSelection,
+  EditorView,
+  gutter,
+  GutterMarker,
+  highlightActiveLine,
+  highlightActiveLineGutter,
+  keymap,
+  lineNumbers,
+  rectangularSelection,
+} from "@codemirror/view";
+
+export interface EditorCallbacks {
+  onDocChanged: () => void;
+  onCursorChanged: (line: number, col: number, chars: number) => void;
+}
+
+export interface SearchOptions {
+  caseSensitive: boolean;
+  wholeWord: boolean;
+  wrap: boolean;
+  backward?: boolean;
+}
+
+export interface CharacterStats {
+  isSelection: boolean;
+  chars: number;
+  utf8Bytes: number;
+  words: number;
+  lines: number;
+}
+
+export interface MarkerEntry {
+  line: number;
+  text: string;
+}
+
+// ---------------------------------------------------------------------------
+// Markers (Bookmarked Lines) Extension
+// ---------------------------------------------------------------------------
+
+class MarkerDot extends GutterMarker {
+  toDOM(): HTMLElement {
+    const dot = document.createElement("span");
+    dot.className = "cm-marker-dot";
+    dot.title = "Marker (F9)";
+    return dot;
+  }
+}
+
+const markerDotInstance = new MarkerDot();
+
+const toggleMarkerEffect = StateEffect.define<{ pos: number }>();
+const clearMarkersEffect = StateEffect.define<void>();
+const invertMarkersEffect = StateEffect.define<void>();
+
+const markerField = StateField.define<RangeSet<GutterMarker>>({
+  create() {
+    return RangeSet.empty;
+  },
+  update(set, tr) {
+    let next = set;
+    if (tr.docChanged) {
+      // Map existing markers and normalize to logical line starts
+      const mapped = next.map(tr.changes);
+      const lineStarts = new Set<number>();
+      const iter = mapped.iter();
+      while (iter.value) {
+        const pos = Math.min(iter.from, tr.state.doc.length);
+        lineStarts.add(tr.state.doc.lineAt(pos).from);
+        iter.next();
+      }
+      const sorted = Array.from(lineStarts).sort((a, b) => a - b);
+      const builder = new RangeSetBuilder<GutterMarker>();
+      for (const from of sorted) {
+        builder.add(from, from, markerDotInstance);
+      }
+      next = builder.finish();
+    }
+
+    for (const effect of tr.effects) {
+      if (effect.is(clearMarkersEffect)) {
+        next = RangeSet.empty;
+      } else if (effect.is(toggleMarkerEffect)) {
+        const lineFrom = tr.state.doc.lineAt(
+          Math.min(effect.value.pos, tr.state.doc.length)
+        ).from;
+        let exists = false;
+        next.between(lineFrom, lineFrom, () => {
+          exists = true;
+        });
+        if (exists) {
+          next = next.update({
+            filter: (from) => from !== lineFrom,
+          });
+        } else {
+          next = next.update({
+            add: [markerDotInstance.range(lineFrom)],
+            sort: true,
+          });
+        }
+      } else if (effect.is(invertMarkersEffect)) {
+        const markedStarts = new Set<number>();
+        const iter = next.iter();
+        while (iter.value) {
+          markedStarts.add(iter.from);
+          iter.next();
+        }
+        const builder = new RangeSetBuilder<GutterMarker>();
+        for (let ln = 1; ln <= tr.state.doc.lines; ln++) {
+          const from = tr.state.doc.line(ln).from;
+          if (!markedStarts.has(from)) {
+            builder.add(from, from, markerDotInstance);
+          }
+        }
+        next = builder.finish();
+      }
+    }
+    return next;
+  },
+});
+
+const markerGutterExtension = gutter({
+  class: "cm-marker-gutter",
+  markers: (view) => view.state.field(markerField),
+  initialSpacer: () => markerDotInstance,
+  domEventHandlers: {
+    mousedown(view, line) {
+      view.dispatch({ effects: toggleMarkerEffect.of({ pos: line.from }) });
+      return true;
+    },
+  },
+});
+
+// ---------------------------------------------------------------------------
+// Cursor Indicator Gutter (small right-pointing triangle next to active line)
+// ---------------------------------------------------------------------------
+
+class CursorIndicatorMarker extends GutterMarker {
+  toDOM(): HTMLElement {
+    const el = document.createElement("span");
+    el.className = "cm-cursor-indicator-arrow";
+    el.innerHTML = `<svg viewBox="0 0 10 10" width="9" height="9"><polygon points="2,1 9,5 2,9" fill="currentColor"/></svg>`;
+    return el;
+  }
+}
+
+const cursorIndicatorMarkerInstance = new CursorIndicatorMarker();
+
+const cursorIndicatorGutterExtension = gutter({
+  class: "cm-cursor-indicator-gutter",
+  lineMarker(view, line) {
+    const head = view.state.selection.main.head;
+    const activeFrom = view.state.doc.lineAt(head).from;
+    return line.from === activeFrom ? cursorIndicatorMarkerInstance : null;
+  },
+  lineMarkerChange(update) {
+    return update.selectionSet || update.docChanged;
+  },
+  initialSpacer: () => cursorIndicatorMarkerInstance,
+});
+
+// ---------------------------------------------------------------------------
+// Search helpers
+// ---------------------------------------------------------------------------
+
+function isWordChar(ch: string): boolean {
+  return /[\p{L}\p{N}_]/u.test(ch);
+}
+
+function findAllMatchRanges(
+  text: string,
+  query: string,
+  caseSensitive: boolean,
+  wholeWord: boolean
+): Array<{ from: number; to: number }> {
+  const ranges: Array<{ from: number; to: number }> = [];
+  if (!query) return ranges;
+
+  const haystack = caseSensitive ? text : text.toLowerCase();
+  const needle = caseSensitive ? query : query.toLowerCase();
+  const qlen = needle.length;
+  let pos = 0;
+
+  while (pos <= haystack.length - qlen) {
+    const idx = haystack.indexOf(needle, pos);
+    if (idx === -1) break;
+    const end = idx + qlen;
+    if (wholeWord) {
+      const beforeOk = idx === 0 || !isWordChar(text[idx - 1]);
+      const afterOk = end >= text.length || !isWordChar(text[end]);
+      if (!beforeOk || !afterOk) {
+        pos = idx + 1;
+        continue;
+      }
+    }
+    ranges.push({ from: idx, to: end });
+    pos = end;
+  }
+  return ranges;
+}
+
+function invertCase(s: string): string {
+  let out = "";
+  for (const ch of s) {
+    const up = ch.toUpperCase();
+    const lo = ch.toLowerCase();
+    out += ch === up ? lo : up;
+  }
+  return out;
+}
+
+function capitalizeText(s: string): string {
+  return s.replace(/(^|[\s\p{P}])([\p{L}])/gu, (_m, sep: string, ch: string) => {
+    return sep + ch.toUpperCase();
+  });
+}
+
+// ---------------------------------------------------------------------------
+// SifreliEditor
+// ---------------------------------------------------------------------------
+
+export class SifreliEditor {
+  public readonly view: EditorView;
+  private readonly lineNumbersComp = new Compartment();
+  private readonly cursorIndicatorComp = new Compartment();
+  private readonly fontComp = new Compartment();
+  private readonly callbacks: EditorCallbacks;
+  private showLineNumbers: boolean;
+  private showCursorIndicator: boolean;
+  private fontFamily: string;
+  private fontSizePt: number;
+
+  constructor(
+    container: HTMLElement,
+    initialText: string,
+    opts: {
+      showLineNumbers: boolean;
+      showCursorIndicator: boolean;
+      fontFamily: string;
+      fontSizePt: number;
+    },
+    callbacks: EditorCallbacks
+  ) {
+    this.showLineNumbers = opts.showLineNumbers;
+    this.showCursorIndicator = opts.showCursorIndicator;
+    this.fontFamily = opts.fontFamily;
+    this.fontSizePt = opts.fontSizePt;
+    this.callbacks = callbacks;
+
+    this.view = new EditorView({
+      state: this.createState(initialText),
+      parent: container,
+    });
+  }
+
+  private fontExtension(): Extension {
+    return EditorView.theme({
+      "&": {
+        fontFamily: `"${this.fontFamily}", monospace`,
+        fontSize: `${this.fontSizePt}pt`,
+      },
+      ".cm-scroller": {
+        fontFamily: `"${this.fontFamily}", monospace`,
+      },
+    });
+  }
+
+  public createState(text: string): EditorState {
+    return EditorState.create({
+      doc: text,
+      extensions: [
+        history(),
+        drawSelection(),
+        EditorState.allowMultipleSelections.of(true),
+        rectangularSelection(),
+        crosshairCursor(),
+        highlightActiveLine(),
+        highlightActiveLineGutter(),
+        markerField,
+        markerGutterExtension,
+        this.cursorIndicatorComp.of(
+          this.showCursorIndicator ? cursorIndicatorGutterExtension : []
+        ),
+        this.lineNumbersComp.of(this.showLineNumbers ? lineNumbers() : []),
+        this.fontComp.of(this.fontExtension()),
+        keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap]),
+        EditorView.updateListener.of((update) => {
+          if (update.docChanged) {
+            this.callbacks.onDocChanged();
+          }
+          if (update.docChanged || update.selectionSet) {
+            this.emitCursor(update.state);
+          }
+        }),
+      ],
+    });
+  }
+
+  public setState(state: EditorState): void {
+    this.view.setState(state);
+    this.view.dispatch({
+      effects: [
+        this.cursorIndicatorComp.reconfigure(
+          this.showCursorIndicator ? cursorIndicatorGutterExtension : []
+        ),
+        this.lineNumbersComp.reconfigure(
+          this.showLineNumbers ? lineNumbers() : []
+        ),
+        this.fontComp.reconfigure(this.fontExtension()),
+      ],
+    });
+    this.emitCursor(this.view.state);
+  }
+
+  public getState(): EditorState {
+    return this.view.state;
+  }
+
+  public getText(): string {
+    return this.view.state.doc.toString();
+  }
+
+  public focus(): void {
+    this.view.focus();
+  }
+
+  public setLineNumbers(show: boolean): void {
+    this.showLineNumbers = show;
+    this.view.dispatch({
+      effects: this.lineNumbersComp.reconfigure(show ? lineNumbers() : []),
+    });
+  }
+
+  public setCursorIndicator(show: boolean): void {
+    this.showCursorIndicator = show;
+    this.view.dispatch({
+      effects: this.cursorIndicatorComp.reconfigure(
+        show ? cursorIndicatorGutterExtension : []
+      ),
+    });
+  }
+
+  public setFont(family: string, sizePt: number): void {
+    this.fontFamily = family;
+    this.fontSizePt = sizePt;
+    this.view.dispatch({
+      effects: this.fontComp.reconfigure(this.fontExtension()),
+    });
+    this.updateBlockCursorWidth();
+  }
+
+  public setBlockCursor(enabled: boolean): void {
+    this.view.dom.parentElement?.classList.toggle("block-cursor", enabled);
+    if (enabled) {
+      this.updateBlockCursorWidth();
+    }
+  }
+
+  public updateBlockCursorWidth(): void {
+    const cw = this.view.defaultCharacterWidth;
+    if (cw > 2) {
+      document.documentElement.style.setProperty("--block-cursor-w", `${cw}px`);
+    }
+  }
+
+  public getGutterWidth(): number {
+    const g = this.view.dom.querySelector(".cm-gutters") as HTMLElement | null;
+    return g ? g.getBoundingClientRect().width : 0;
+  }
+
+  public getScrollLeft(): number {
+    return this.view.scrollDOM.scrollLeft;
+  }
+
+  public getCharWidth(): number {
+    return this.view.defaultCharacterWidth || 8;
+  }
+
+  public getCursorCoordsX(): number | null {
+    const pos = this.view.state.selection.main.head;
+    const coords = this.view.coordsAtPos(pos);
+    if (!coords) return null;
+    const hostRect = this.view.dom.parentElement?.getBoundingClientRect();
+    if (!hostRect) return null;
+    return coords.left - hostRect.left;
+  }
+
+  public getCurrentCol(): number {
+    const state = this.view.state;
+    const pos = state.selection.main.head;
+    const lineObj = state.doc.lineAt(pos);
+    return pos - lineObj.from + 1;
+  }
+
+  // -------------------------------------------------------------------------
+  // Edit Operations
+  // -------------------------------------------------------------------------
+
+  public undo(): void {
+    cmUndo(this.view);
+    this.view.focus();
+  }
+
+  public redo(): void {
+    cmRedo(this.view);
+    this.view.focus();
+  }
+
+  public selectAll(): void {
+    cmSelectAll(this.view);
+    this.view.focus();
+  }
+
+  public async copy(): Promise<void> {
+    const sel = this.getSelectedText();
+    if (!sel) return;
+    try {
+      await navigator.clipboard.writeText(sel);
+    } catch {
+      document.execCommand("copy");
+    }
+    this.view.focus();
+  }
+
+  public async cut(): Promise<void> {
+    const sel = this.getSelectedText();
+    if (!sel) return;
+    try {
+      await navigator.clipboard.writeText(sel);
+      this.view.dispatch(this.view.state.replaceSelection(""));
+    } catch {
+      document.execCommand("cut");
+    }
+    this.view.focus();
+  }
+
+  public async paste(): Promise<void> {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text !== undefined) {
+        this.insertTextAtCursors(text);
+      }
+    } catch {
+      document.execCommand("paste");
+    }
+    this.view.focus();
+  }
+
+  public convertSelection(
+    mode: "upper" | "lower" | "invert" | "capitalize"
+  ): void {
+    const state = this.view.state;
+    const transform = (s: string): string => {
+      switch (mode) {
+        case "upper":
+          return s.toUpperCase();
+        case "lower":
+          return s.toLowerCase();
+        case "invert":
+          return invertCase(s);
+        case "capitalize":
+          return capitalizeText(s.toLowerCase());
+      }
+    };
+
+    let changed = false;
+    const tr = state.changeByRange((range) => {
+      if (range.empty) return { range };
+      const selected = state.sliceDoc(range.from, range.to);
+      const converted = transform(selected);
+      if (converted !== selected) changed = true;
+      return {
+        changes: { from: range.from, to: range.to, insert: converted },
+        range: EditorSelection.range(range.from, range.from + converted.length),
+      };
+    });
+    if (changed) {
+      this.view.dispatch(tr);
+    }
+    this.view.focus();
+  }
+
+  public insertTextAtCursors(text: string): void {
+    const state = this.view.state;
+    const tr = state.changeByRange((range) => ({
+      changes: { from: range.from, to: range.to, insert: text },
+      range: EditorSelection.cursor(range.from + text.length),
+    }));
+    this.view.dispatch(tr);
+    this.view.focus();
+  }
+
+  public getCharacterStats(): CharacterStats {
+    const state = this.view.state;
+    const main = state.selection.main;
+    const isSelection = !main.empty;
+    const text = isSelection
+      ? state.sliceDoc(main.from, main.to)
+      : state.doc.toString();
+    const utf8Bytes = new TextEncoder().encode(text).length;
+    const trimmed = text.trim();
+    const words = trimmed ? trimmed.split(/\s+/).length : 0;
+    const lines = isSelection
+      ? text.split("\n").length
+      : state.doc.lines;
+    return {
+      isSelection,
+      chars: Array.from(text).length,
+      utf8Bytes,
+      words,
+      lines,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Navigation & Selection Helpers
+  // -------------------------------------------------------------------------
+
+  public getCurrentLineNumber(): number {
+    return this.view.state.doc.lineAt(this.view.state.selection.main.head).number;
+  }
+
+  public getLineCount(): number {
+    return this.view.state.doc.lines;
+  }
+
+  public getSelectedText(): string {
+    const main = this.view.state.selection.main;
+    if (main.empty) return "";
+    return this.view.state.sliceDoc(main.from, main.to);
+  }
+
+  public getWordUnderCursor(): { word: string; from: number; to: number } | null {
+    const state = this.view.state;
+    const main = state.selection.main;
+    if (!main.empty) {
+      const sel = state.sliceDoc(main.from, main.to);
+      if (!sel.includes("\n")) {
+        return { word: sel, from: main.from, to: main.to };
+      }
+    }
+    const wordRange = state.wordAt(main.head);
+    if (!wordRange) return null;
+    const word = state.sliceDoc(wordRange.from, wordRange.to).trim();
+    if (!word) return null;
+    return { word, from: wordRange.from, to: wordRange.to };
+  }
+
+  public jumpToLocation(lineNum: number, col = 0, length = 0): void {
+    const doc = this.view.state.doc;
+    const clampedLine = Math.max(1, Math.min(lineNum, doc.lines));
+    const lineObj = doc.line(clampedLine);
+    const start = Math.min(lineObj.from + Math.max(0, col), lineObj.to);
+    const end = Math.min(start + Math.max(0, length), doc.length);
+
+    this.view.dispatch({
+      selection: EditorSelection.range(start, end),
+      effects: EditorView.scrollIntoView(start, { y: "center" }),
+    });
+    this.view.focus();
+  }
+
+  // -------------------------------------------------------------------------
+  // Markers
+  // -------------------------------------------------------------------------
+
+  public toggleMarker(): void {
+    const pos = this.view.state.selection.main.head;
+    this.view.dispatch({ effects: toggleMarkerEffect.of({ pos }) });
+  }
+
+  public clearAllMarkers(): void {
+    this.view.dispatch({ effects: clearMarkersEffect.of() });
+  }
+
+  public invertMarkers(): void {
+    this.view.dispatch({ effects: invertMarkersEffect.of() });
+  }
+
+  public getMarkerLines(): MarkerEntry[] {
+    const doc = this.view.state.doc;
+    const set = this.view.state.field(markerField);
+    const result: MarkerEntry[] = [];
+    const iter = set.iter();
+    while (iter.value) {
+      const lineObj = doc.lineAt(Math.min(iter.from, doc.length));
+      result.push({ line: lineObj.number, text: lineObj.text.trim() });
+      iter.next();
+    }
+    return result;
+  }
+
+  public nextMarker(): boolean {
+    const markers = this.getMarkerLines();
+    if (markers.length === 0) return false;
+    const curLine = this.getCurrentLineNumber();
+    const target = markers.find((m) => m.line > curLine) ?? markers[0];
+    this.jumpToLocation(target.line, 0, 0);
+    return true;
+  }
+
+  public previousMarker(): boolean {
+    const markers = this.getMarkerLines();
+    if (markers.length === 0) return false;
+    const curLine = this.getCurrentLineNumber();
+    const reversed = [...markers].reverse();
+    const target = reversed.find((m) => m.line < curLine) ?? markers[markers.length - 1];
+    this.jumpToLocation(target.line, 0, 0);
+    return true;
+  }
+
+  // -------------------------------------------------------------------------
+  // Find & Replace
+  // -------------------------------------------------------------------------
+
+  public findInView(query: string, opts: SearchOptions): boolean {
+    if (!query) return false;
+    const docText = this.getText();
+    const matches = findAllMatchRanges(
+      docText,
+      query,
+      opts.caseSensitive,
+      opts.wholeWord
+    );
+    if (matches.length === 0) return false;
+
+    const main = this.view.state.selection.main;
+    let target: { from: number; to: number } | undefined;
+
+    if (opts.backward) {
+      const searchBefore = main.from;
+      for (let i = matches.length - 1; i >= 0; i--) {
+        if (matches[i].from < searchBefore) {
+          target = matches[i];
+          break;
+        }
+      }
+      if (!target && opts.wrap) {
+        target = matches[matches.length - 1];
+      }
+    } else {
+      const searchAfter = main.to;
+      target = matches.find((m) => m.from >= searchAfter);
+      if (!target && opts.wrap) {
+        target = matches[0];
+      }
+    }
+
+    if (!target) return false;
+    this.view.dispatch({
+      selection: EditorSelection.range(target.from, target.to),
+      effects: EditorView.scrollIntoView(target.from, { y: "center" }),
+    });
+    return true;
+  }
+
+  public replaceCurrentMatch(
+    query: string,
+    replacement: string,
+    opts: SearchOptions
+  ): boolean {
+    if (!query) return false;
+    const main = this.view.state.selection.main;
+    const selected = main.empty
+      ? ""
+      : this.view.state.sliceDoc(main.from, main.to);
+    const isMatch = opts.caseSensitive
+      ? selected === query
+      : selected.toLowerCase() === query.toLowerCase();
+
+    if (!main.empty && isMatch) {
+      this.view.dispatch({
+        changes: { from: main.from, to: main.to, insert: replacement },
+        selection: EditorSelection.cursor(main.from + replacement.length),
+      });
+    }
+    return this.findInView(query, { ...opts, backward: false });
+  }
+
+  public replaceAllInCurrent(
+    query: string,
+    replacement: string,
+    opts: { caseSensitive: boolean; wholeWord: boolean }
+  ): number {
+    const matches = findAllMatchRanges(
+      this.getText(),
+      query,
+      opts.caseSensitive,
+      opts.wholeWord
+    );
+    if (matches.length === 0) return 0;
+    const changes: ChangeSpec[] = matches.map((m) => ({
+      from: m.from,
+      to: m.to,
+      insert: replacement,
+    }));
+    this.view.dispatch({ changes });
+    return matches.length;
+  }
+
+  public static replaceAllInState(
+    state: EditorState,
+    query: string,
+    replacement: string,
+    opts: { caseSensitive: boolean; wholeWord: boolean }
+  ): { state: EditorState; count: number } {
+    const matches = findAllMatchRanges(
+      state.doc.toString(),
+      query,
+      opts.caseSensitive,
+      opts.wholeWord
+    );
+    if (matches.length === 0) return { state, count: 0 };
+    const changes: ChangeSpec[] = matches.map((m) => ({
+      from: m.from,
+      to: m.to,
+      insert: replacement,
+    }));
+    const tr = state.update({ changes });
+    return { state: tr.state, count: matches.length };
+  }
+
+  public static findLineMatchesInText(
+    text: string,
+    query: string,
+    caseSensitive: boolean,
+    wholeWord: boolean
+  ): Array<{ line: number; col: number; preview: string }> {
+    const results: Array<{ line: number; col: number; preview: string }> = [];
+    if (!query) return results;
+    const lines = text.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const lineText = lines[i];
+      const lineMatches = findAllMatchRanges(
+        lineText,
+        query,
+        caseSensitive,
+        wholeWord
+      );
+      for (const m of lineMatches) {
+        results.push({
+          line: i + 1,
+          col: m.from,
+          preview: lineText.trim(),
+        });
+      }
+    }
+    return results;
+  }
+
+  private emitCursor(state: EditorState): void {
+    const hasSel = state.selection.ranges.some((r) => !r.empty);
+    this.view.dom.classList.toggle("has-selection", hasSel);
+    const pos = state.selection.main.head;
+    const lineObj = state.doc.lineAt(pos);
+    const line = lineObj.number;
+    const col = pos - lineObj.from + 1;
+    this.callbacks.onCursorChanged(line, col, state.doc.length);
+  }
+}

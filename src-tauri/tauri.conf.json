@@ -1,0 +1,45 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Sifreli Edit",
+  "version": "1.0.0",
+  "identifier": "com.zorkytech.sifreliedit",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Sifreli Edit",
+        "width": 1020,
+        "height": 700,
+        "minWidth": 640,
+        "minHeight": 420,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "publisher": "Zorkytech Inc",
+    "copyright": "Copyright © 2026 Michael Holm Andersen (Zorkytech Inc)",
+    "fileAssociations": [
+      {
+        "ext": ["sifr"],
+        "name": "Sifreli Encrypted Text File",
+        "description": "Sifreli Encrypted Text File",
+        "role": "Editor"
+      }
+    ]
+  }
+}
