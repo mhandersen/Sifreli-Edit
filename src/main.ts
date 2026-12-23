@@ -6,6 +6,7 @@ import { showAboutDialog } from "./dialogs/aboutDialog";
 import { showMessageDialog, showUnsavedDialog } from "./dialogs/confirmDialog";
 import { FindInFilesPanel } from "./dialogs/findInFilesDialog";
 import { FindReplacePanel } from "./dialogs/findReplaceDialog";
+import { showGeneratePasswordDialog } from "./dialogs/generatePasswordDialog";
 import { showGoToLineDialog } from "./dialogs/goToLineDialog";
 import { showMarkerListDialog } from "./dialogs/markerListDialog";
 import { showPasswordDialog } from "./dialogs/passwordDialog";
@@ -131,6 +132,7 @@ class SifreliApp {
       onRedo: () => this.editor.redo(),
       onFind: () => this.showFindDialog(false),
       onReplace: () => this.showFindDialog(true),
+      onGeneratePassword: () => void this.openGeneratePassword(),
       onSettings: () => void this.openSettings(),
       onLock: () => void this.lockEditor(),
     });
@@ -1158,9 +1160,14 @@ class SifreliApp {
         addMenuItem(sub, "Filepath", "", () =>
           void this.insertToken("filepath")
         );
+        addMenuSep(sub);
+        addMenuItem(sub, "GUID", "", () => void this.insertToken("guid"));
       });
 
       addMenuSep(drop);
+      addMenuItem(drop, "Generate Password...", "", () =>
+        void this.openGeneratePassword()
+      );
       addMenuItem(drop, "Character Count...", "", () =>
         void this.showCharacterCount()
       );
@@ -1355,7 +1362,14 @@ class SifreliApp {
   // ---------------------------------------------------------------------------
 
   private async insertToken(
-    kind: "date" | "date_long" | "time" | "time_long" | "filename" | "filepath"
+    kind:
+      | "date"
+      | "date_long"
+      | "time"
+      | "time_long"
+      | "filename"
+      | "filepath"
+      | "guid"
   ): Promise<void> {
     const tab = this.activeTab();
     if (!tab) return;
@@ -1364,11 +1378,30 @@ class SifreliApp {
       text = this.tabName(tab);
     } else if (kind === "filepath") {
       text = tab.filePath ?? this.tabName(tab);
+    } else if (kind === "guid") {
+      if (typeof crypto.randomUUID === "function") {
+        text = crypto.randomUUID();
+      } else {
+        const bytes = new Uint8Array(16);
+        crypto.getRandomValues(bytes);
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+        text = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+      }
     } else {
       text = await invoke<string>("cmd_format_now", { kind });
     }
     if (text) {
       this.editor.insertTextAtCursors(text);
+    }
+  }
+
+  private async openGeneratePassword(): Promise<void> {
+    const pwd = await showGeneratePasswordDialog();
+    if (pwd) {
+      this.editor.insertTextAtCursors(pwd);
+      this.editor.focus();
     }
   }
 
