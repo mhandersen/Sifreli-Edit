@@ -2738,7 +2738,7 @@ class SifreliApp {
 
   private setupGlobalShortcuts(): void {
     window.addEventListener("keydown", (e) => {
-      if (this.lockScreen?.isLocked()) return;
+      if (e.defaultPrevented || this.lockScreen?.isLocked()) return;
       const key = e.key.toLowerCase();
 
       // Function keys (with or without modifiers)

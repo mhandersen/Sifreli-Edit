@@ -325,9 +325,37 @@ export class SifreliEditor {
           { key: "Mod-d", run: cmCopyLineDown },
           { key: "Mod-Shift-ArrowUp", run: cmMoveLineUp },
           { key: "Mod-Shift-ArrowDown", run: cmMoveLineDown },
+          {
+            key: "Mod-u",
+            run: () => {
+              this.convertSelection("upper");
+              return true;
+            },
+          },
+          {
+            key: "Mod-Shift-u",
+            run: () => {
+              this.convertSelection("capitalize");
+              return true;
+            },
+          },
+          {
+            key: "Mod-l",
+            run: () => {
+              this.convertSelection("lower");
+              return true;
+            },
+          },
+          {
+            key: "Mod-k",
+            run: () => {
+              this.convertSelection("invert");
+              return true;
+            },
+          },
           indentWithTab,
           ...defaultKeymap,
-          ...historyKeymap,
+          ...historyKeymap.filter((b) => b.key !== "Mod-u"),
         ]),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
