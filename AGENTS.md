@@ -3,7 +3,7 @@
 ## Product & Identity
 - **App name & window titlebar:** `Sifreli Edit`
 - **Author:** `Michael Holm Andersen`
-- **Company:** `Zorkytech Inc` (exact casing — never `ZorkyTech`)
+- **Company:** `Zorkytech Inc.` (exact casing with trailing period — never `ZorkyTech` or `Zorkytech Inc`)
 - **Website:** `https://sifreliedit.com/`
 - **Online User Manual:** `https://sifreliedit.com/manual/`
 - **No email address:** Never include any email address in the About dialog, documentation, or website.

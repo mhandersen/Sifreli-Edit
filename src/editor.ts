@@ -1,8 +1,11 @@
 import {
+  copyLineDown as cmCopyLineDown,
   defaultKeymap,
   history,
   historyKeymap,
   indentWithTab,
+  moveLineDown as cmMoveLineDown,
+  moveLineUp as cmMoveLineUp,
   redo as cmRedo,
   selectAll as cmSelectAll,
   undo as cmUndo,
@@ -318,7 +321,14 @@ export class SifreliEditor {
         this.fontComp.of(this.fontExtension()),
         this.readOnlyComp.of(EditorState.readOnly.of(readOnly)),
         this.wordWrapComp.of(wordWrap ? EditorView.lineWrapping : []),
-        keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap]),
+        keymap.of([
+          { key: "Mod-d", run: cmCopyLineDown },
+          { key: "Mod-Shift-ArrowUp", run: cmMoveLineUp },
+          { key: "Mod-Shift-ArrowDown", run: cmMoveLineDown },
+          indentWithTab,
+          ...defaultKeymap,
+          ...historyKeymap,
+        ]),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
             this.callbacks.onDocChanged();
@@ -464,6 +474,24 @@ export class SifreliEditor {
 
   public redo(): void {
     cmRedo(this.view);
+    this.view.focus();
+  }
+
+  public duplicateCurrentLine(): void {
+    if (this.view.state.readOnly) return;
+    cmCopyLineDown(this.view);
+    this.view.focus();
+  }
+
+  public moveLineUp(): void {
+    if (this.view.state.readOnly) return;
+    cmMoveLineUp(this.view);
+    this.view.focus();
+  }
+
+  public moveLineDown(): void {
+    if (this.view.state.readOnly) return;
+    cmMoveLineDown(this.view);
     this.view.focus();
   }
 

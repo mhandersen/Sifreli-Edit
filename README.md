@@ -4,7 +4,7 @@ A fast, offline, encrypted Windows desktop text editor built with **Rust + Tauri
 
 - **Website:** [sifreliedit.com](https://sifreliedit.com/)
 - **Online User Manual:** [sifreliedit.com/manual](https://sifreliedit.com/manual/)
-- **Author:** Michael Holm Andersen (Zorkytech Inc)
+- **Author:** Michael Holm Andersen (Zorkytech Inc.)
 
 ---
 

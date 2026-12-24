@@ -1497,6 +1497,31 @@ class SifreliApp {
       addMenuItem(drop, "Select All", "Ctrl+A", () => this.editor.selectAll());
       addMenuSep(drop);
 
+      const readOnly = this.editor.isReadOnly();
+      addSubMenu(drop, "Line Operations", (sub) => {
+        addMenuItem(
+          sub,
+          "Duplicate Current Line",
+          "Ctrl+D",
+          () => this.editor.duplicateCurrentLine(),
+          readOnly
+        );
+        addMenuItem(
+          sub,
+          "Move Up Current Line",
+          "Ctrl+Shift+Up",
+          () => this.editor.moveLineUp(),
+          readOnly
+        );
+        addMenuItem(
+          sub,
+          "Move Down Current Line",
+          "Ctrl+Shift+Down",
+          () => this.editor.moveLineDown(),
+          readOnly
+        );
+      });
+
       addSubMenu(drop, "Convert", (sub) => {
         addMenuItem(sub, "Upper Case", "Ctrl+U", () =>
           this.editor.convertSelection("upper")

@@ -139,7 +139,7 @@ fn get_app_info() -> AppInfo {
         name: "Sifreli Edit",
         version: "1.0.0",
         author: "Michael Holm Andersen",
-        company: "Zorkytech Inc",
+        company: "Zorkytech Inc.",
         website: "https://sifreliedit.com/",
         manual_url: "https://sifreliedit.com/manual/",
         license: "GNU General Public License v3.0 or later",

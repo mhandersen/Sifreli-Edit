@@ -2,7 +2,7 @@
 name = "sifreli-edit"
 version = "1.0.0"
 description = "Sifreli Edit — Encrypted Windows desktop text editor"
-authors = ["Michael Holm Andersen <Zorkytech Inc>"]
+authors = ["Michael Holm Andersen <Zorkytech Inc.>"]
 edition = "2021"
 
 [lib]
