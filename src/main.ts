@@ -2124,6 +2124,33 @@ class SifreliApp {
       .forEach((el) => el.classList.remove("open"));
   }
 
+  private positionSubMenu(sub: HTMLElement, drop: HTMLElement): void {
+    // Reset inline positioning before measuring natural geometry
+    drop.style.top = "-4px";
+    drop.style.maxWidth = "";
+    drop.style.maxHeight = "";
+
+    const margin = 8;
+    const topMin = 34; // below menubar
+    const subRect = sub.getBoundingClientRect();
+    const availW = Math.max(
+      200,
+      Math.floor(window.innerWidth - subRect.right - margin)
+    );
+    drop.style.maxWidth = `${Math.min(480, availW)}px`;
+
+    const maxH = Math.max(120, Math.floor(window.innerHeight - topMin - margin));
+    drop.style.maxHeight = `${maxH}px`;
+
+    const dropRect = drop.getBoundingClientRect();
+    if (dropRect.bottom > window.innerHeight - margin) {
+      const overflow = dropRect.bottom - (window.innerHeight - margin);
+      const minTopRel = topMin - subRect.top;
+      const desiredTopRel = Math.max(minTopRel, -4 - overflow);
+      drop.style.top = `${Math.round(desiredTopRel)}px`;
+    }
+  }
+
   private buildMenuBar(): void {
     this.menubarEl.innerHTML = "";
 
@@ -2213,12 +2240,17 @@ class SifreliApp {
       recentTrigger.className = "menu-item";
       recentTrigger.innerHTML = `<span>Recent Files</span><span class="menu-shortcut">▸</span>`;
       const recentDrop = document.createElement("div");
-      recentDrop.className = "menu-dropdown";
+      recentDrop.className = "menu-dropdown menu-recent";
 
       const limit = Math.max(1, this.settings.recent_files_limit || 20);
-      const recent = (this.settings.recent_files || []).slice(0, limit);
+      const allRecent = (this.settings.recent_files || []).slice(0, limit);
+      // Dynamically fit inline recent-file rows to the current window height so
+      // Clear Recent Files List and More Recent Files... always remain visible.
+      const usableHeight = Math.max(72, window.innerHeight - 116);
+      const maxVisibleRecent = Math.max(3, Math.floor(usableHeight / 24));
+      const visibleRecent = allRecent.slice(0, maxVisibleRecent);
       const keys = "1234567890abcdefghijklmnopqrstuvwxyz";
-      if (recent.length === 0) {
+      if (visibleRecent.length === 0) {
         const empty = document.createElement("button");
         empty.type = "button";
         empty.className = "menu-item";
@@ -2226,11 +2258,12 @@ class SifreliApp {
         empty.textContent = "(Empty)";
         recentDrop.appendChild(empty);
       } else {
-        recent.forEach((p, idx) => {
+        visibleRecent.forEach((p, idx) => {
           const prefix = idx < keys.length ? `${keys[idx]} ` : "";
           const b = document.createElement("button");
           b.type = "button";
           b.className = "menu-item";
+          b.title = p;
           const span = document.createElement("span");
           span.className = "menu-sub-item-path";
           span.textContent = `${prefix}${p}`;
@@ -2250,7 +2283,7 @@ class SifreliApp {
       const clearBtn = document.createElement("button");
       clearBtn.type = "button";
       clearBtn.className = "menu-item";
-      clearBtn.disabled = recent.length === 0;
+      clearBtn.disabled = allRecent.length === 0;
       clearBtn.textContent = "Clear Recent Files List";
       clearBtn.addEventListener("click", async () => {
         this.closeAllMenus();
@@ -2262,14 +2295,20 @@ class SifreliApp {
       const moreBtn = document.createElement("button");
       moreBtn.type = "button";
       moreBtn.className = "menu-item";
-      moreBtn.disabled = recent.length === 0;
-      moreBtn.textContent = "More Recent Files...";
+      moreBtn.disabled = allRecent.length === 0;
+      moreBtn.textContent =
+        allRecent.length > visibleRecent.length
+          ? `More Recent Files... (${allRecent.length} total)`
+          : "More Recent Files...";
       moreBtn.addEventListener("click", () => {
         this.closeAllMenus();
         void this.openMoreRecentFiles();
       });
       recentDrop.appendChild(moreBtn);
 
+      recentSub.addEventListener("mouseenter", () =>
+        this.positionSubMenu(recentSub, recentDrop)
+      );
       recentSub.appendChild(recentTrigger);
       recentSub.appendChild(recentDrop);
       fileDrop.appendChild(recentSub);
@@ -2398,6 +2437,9 @@ class SifreliApp {
       const subDrop = document.createElement("div");
       subDrop.className = "menu-dropdown";
       populate(subDrop);
+      sub.addEventListener("mouseenter", () =>
+        this.positionSubMenu(sub, subDrop)
+      );
       sub.append(trig, subDrop);
       parent.appendChild(sub);
     };
