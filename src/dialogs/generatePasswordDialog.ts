@@ -111,6 +111,20 @@ export function generatePassword(opts: PasswordGenOptions): {
   return { password: chars.join(""), entropyBits };
 }
 
+export function generateQuickPassword(length: number): string {
+  const len = Math.max(4, Math.min(128, Math.floor(length) || 20));
+  return generatePassword({
+    length: len,
+    uppercase: true,
+    lowercase: true,
+    numbers: true,
+    symbols: true,
+    customSymbols: DEFAULT_SYMBOLS,
+    excludeAmbiguous: true,
+    requireEachSet: true,
+  }).password;
+}
+
 function strengthFromEntropy(bits: number): {
   pct: number;
   label: string;

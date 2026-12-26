@@ -86,7 +86,7 @@ export class AppToolbar {
       { id: "unarchive", title: "Unarchive File", svg: SVG.unarchive, colorGroup: 3, onClick: actions.onUnarchiveFile },
       { id: "searchArchive", title: "Search Archive...", svg: SVG.searchArchive, colorGroup: 3, onClick: actions.onSearchArchive },
       { sep: true },
-      { id: "genPassword", title: "Generate Password...", svg: SVG.key, colorGroup: 3, onClick: actions.onGeneratePassword },
+      { id: "genPassword", title: "Generate Password... (Ctrl+Alt+P)", svg: SVG.key, colorGroup: 3, onClick: actions.onGeneratePassword },
       { id: "settings", title: "Settings... (Ctrl+,)", svg: SVG.settings, colorGroup: 3, onClick: actions.onSettings },
       { id: "lock", title: "Lock Editor (Ctrl+Alt+L)", svg: SVG.lock, colorGroup: 3, onClick: actions.onLock },
     ];

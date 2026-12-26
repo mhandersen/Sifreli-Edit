@@ -16,7 +16,10 @@ import {
 import { showFileInfoDialog } from "./dialogs/fileInfoDialog";
 import { FindInFilesPanel } from "./dialogs/findInFilesDialog";
 import { FindReplacePanel } from "./dialogs/findReplaceDialog";
-import { showGeneratePasswordDialog } from "./dialogs/generatePasswordDialog";
+import {
+  generateQuickPassword,
+  showGeneratePasswordDialog,
+} from "./dialogs/generatePasswordDialog";
 import { showGoToLineDialog } from "./dialogs/goToLineDialog";
 import { showMarkerListDialog } from "./dialogs/markerListDialog";
 import { showPasswordDialog } from "./dialogs/passwordDialog";
@@ -572,8 +575,14 @@ class SifreliApp {
     addSep();
     addItem(
       "Generate Password...",
-      "",
+      "Ctrl+Alt+P",
       () => void this.openGeneratePassword(),
+      readOnly
+    );
+    addItem(
+      "Insert Password",
+      "Ctrl+Shift+P",
+      () => void this.insertToken("password"),
       readOnly
     );
     addItem("Insert GUID", "", () => void this.insertToken("guid"), readOnly);
@@ -1538,31 +1547,62 @@ class SifreliApp {
       });
 
       addSubMenu(drop, "Insert", (sub) => {
-        addMenuItem(sub, "Date", "", () => void this.insertToken("date"));
-        addMenuItem(sub, "Date Long", "", () =>
-          void this.insertToken("date_long")
+        addMenuItem(sub, "Date", "", () => void this.insertToken("date"), readOnly);
+        addMenuItem(
+          sub,
+          "Date Long",
+          "",
+          () => void this.insertToken("date_long"),
+          readOnly
         );
-        addMenuItem(sub, "Time", "", () => void this.insertToken("time"));
-        addMenuItem(sub, "Time Long", "", () =>
-          void this.insertToken("time_long")
+        addMenuItem(sub, "Time", "", () => void this.insertToken("time"), readOnly);
+        addMenuItem(
+          sub,
+          "Time Long",
+          "",
+          () => void this.insertToken("time_long"),
+          readOnly
         );
-        addMenuItem(sub, "Full Date / Time", "", () =>
-          void this.insertToken("date_time_full")
+        addMenuItem(
+          sub,
+          "Full Date / Time",
+          "",
+          () => void this.insertToken("date_time_full"),
+          readOnly
         );
         addMenuSep(sub);
-        addMenuItem(sub, "Filename", "", () =>
-          void this.insertToken("filename")
+        addMenuItem(
+          sub,
+          "Filename",
+          "",
+          () => void this.insertToken("filename"),
+          readOnly
         );
-        addMenuItem(sub, "Filepath", "", () =>
-          void this.insertToken("filepath")
+        addMenuItem(
+          sub,
+          "Filepath",
+          "",
+          () => void this.insertToken("filepath"),
+          readOnly
         );
         addMenuSep(sub);
-        addMenuItem(sub, "GUID", "", () => void this.insertToken("guid"));
+        addMenuItem(sub, "GUID", "", () => void this.insertToken("guid"), readOnly);
+        addMenuItem(
+          sub,
+          "Password",
+          "Ctrl+Shift+P",
+          () => void this.insertToken("password"),
+          readOnly
+        );
       });
 
       addMenuSep(drop);
-      addMenuItem(drop, "Generate Password...", "", () =>
-        void this.openGeneratePassword()
+      addMenuItem(
+        drop,
+        "Generate Password...",
+        "Ctrl+Alt+P",
+        () => void this.openGeneratePassword(),
+        readOnly
       );
       addMenuItem(drop, "Character Count...", "", () =>
         void this.showCharacterCount()
@@ -1814,14 +1854,17 @@ class SifreliApp {
       | "filename"
       | "filepath"
       | "guid"
+      | "password"
   ): Promise<void> {
     const tab = this.activeTab();
-    if (!tab) return;
+    if (!tab || this.editor.isReadOnly()) return;
     let text = "";
     if (kind === "filename") {
       text = this.tabName(tab);
     } else if (kind === "filepath") {
       text = tab.filePath ?? this.tabName(tab);
+    } else if (kind === "password") {
+      text = generateQuickPassword(this.settings.quick_password_length || 20);
     } else if (kind === "guid") {
       if (typeof crypto.randomUUID === "function") {
         text = crypto.randomUUID();
@@ -1874,6 +1917,7 @@ class SifreliApp {
   }
 
   private async openGeneratePassword(): Promise<void> {
+    if (this.editor.isReadOnly()) return;
     const pwd = await showGeneratePasswordDialog();
     if (pwd) {
       this.editor.insertTextAtCursors(pwd);
@@ -2825,6 +2869,16 @@ class SifreliApp {
       } else if (key === "p" && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         void this.printActiveTab();
+      } else if (key === "p" && e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        if (!document.querySelector(".modal-backdrop")) {
+          void this.insertToken("password");
+        }
+      } else if (key === "p" && e.altKey && !e.shiftKey) {
+        e.preventDefault();
+        if (!document.querySelector(".modal-backdrop")) {
+          void this.openGeneratePassword();
+        }
       } else if (key === "q" && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         void this.requestAppExit();

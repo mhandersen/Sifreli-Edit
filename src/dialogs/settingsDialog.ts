@@ -787,6 +787,14 @@ export function showSettingsDialog(
               Show Matrix digital rain animation on lock screen
             </label>
           </div>
+          <div class="settings-group">
+            <div class="settings-group-title">Quick Insert Password</div>
+            <div class="form-row">
+              <label class="form-label" style="width:210px">Password length (Edit → Insert):</label>
+              <input type="number" class="text-input sec-qplen" min="4" max="128" style="max-width:100px" />
+              <span class="muted-line">(4–128 characters)</span>
+            </div>
+          </div>
         `;
 
         const enCb = contentEl.querySelector(".sec-enable") as HTMLInputElement;
@@ -797,6 +805,7 @@ export function showSettingsDialog(
         const kdfNote = contentEl.querySelector(".sec-kdf-note") as HTMLDivElement;
         const autoLockEl = contentEl.querySelector(".sec-autolock") as HTMLInputElement;
         const matrixCb = contentEl.querySelector(".sec-matrix") as HTMLInputElement;
+        const quickPwdLenEl = contentEl.querySelector(".sec-qplen") as HTMLInputElement;
 
         const syncMasterUi = () => {
           const enabled = Boolean(draft.master_password_enabled);
@@ -936,6 +945,19 @@ export function showSettingsDialog(
         matrixCb.checked = draft.lock_screen_matrix_rain !== false;
         matrixCb.addEventListener("change", () => {
           draft.lock_screen_matrix_rain = matrixCb.checked;
+        });
+
+        quickPwdLenEl.value = String(
+          Math.max(4, Math.min(128, Number(draft.quick_password_length) || 20))
+        );
+        quickPwdLenEl.addEventListener("change", () => {
+          const parsed = parseInt(quickPwdLenEl.value, 10);
+          const clamped = Math.max(
+            4,
+            Math.min(128, Number.isNaN(parsed) ? 20 : parsed)
+          );
+          draft.quick_password_length = clamped;
+          quickPwdLenEl.value = String(clamped);
         });
 
         syncMasterUi();

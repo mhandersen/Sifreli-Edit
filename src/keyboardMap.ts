@@ -29,6 +29,8 @@ export function buildKeyboardMapText(): string {
         ["Convert → Lower Case", "Ctrl+L"],
         ["Convert → Invert Case", "Ctrl+K"],
         ["Convert → Capitalize", "Ctrl+Shift+U"],
+        ["Insert → Password", "Ctrl+Shift+P"],
+        ["Generate Password...", "Ctrl+Alt+P"],
         ["Multi-line / Column Edit", "Alt+Left Drag"],
       ],
     ],

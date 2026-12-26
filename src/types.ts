@@ -39,6 +39,7 @@ export interface AppSettings {
   kdf_preset: "standard" | "high" | "paranoid" | string;
   auto_lock_minutes: number;
   lock_screen_matrix_rain: boolean;
+  quick_password_length: number;
   enforce_encryption: boolean;
   working_folder: string;
   backup_on_save: boolean;
