@@ -39,6 +39,8 @@ export interface AppSettings {
   kdf_preset: "standard" | "high" | "paranoid" | string;
   auto_lock_minutes: number;
   lock_screen_matrix_rain: boolean;
+  clear_clipboard_on_lock: boolean;
+  lock_on_windows_lock: boolean;
   quick_password_length: number;
   enforce_encryption: boolean;
   working_folder: string;
@@ -51,6 +53,7 @@ export interface AppSettings {
   reload_files_on_startup: boolean;
   last_open_files: string[];
   last_active_file: string | null;
+  read_only_files: string[];
   recent_files_limit: number;
   recent_files: string[];
   print_show_header: boolean;
@@ -79,6 +82,7 @@ export interface FileMetadata {
   description: string;
   tags: string[];
   word_wrap?: boolean;
+  read_only?: boolean;
   archived?: boolean;
   archived_at?: number | null;
   original_path?: string | null;
@@ -143,6 +147,9 @@ export interface TabDoc {
   mtime: number;
   fontZoom: number;
   wordWrap: boolean;
+  readOnly: boolean;
+  scrollTop?: number;
+  scrollLeft?: number;
   metadata: FileMetadata;
   editorState: EditorState;
   customTitle?: string;

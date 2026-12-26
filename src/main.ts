@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -80,6 +81,8 @@ class SifreliApp {
   private masterUnlocked = false;
   private isClosingConfirmed = false;
   private isRestoringSession = true;
+  private checkingExternalChange = false;
+  private deletedNotifiedPaths = new Set<string>();
   private suppressingDirty = false;
   private openMenuId: string | null = null;
   private activeContextMenu: HTMLDivElement | null = null;
@@ -179,17 +182,32 @@ class SifreliApp {
         this.suppressingDirty = true;
         this.editor.setState(
           cur.editorState,
-          this.isArchivedTab(cur),
+          this.isTabReadOnly(cur),
           Boolean(cur.wordWrap)
         );
         this.suppressingDirty = false;
         this.applyEditorFont();
+        this.restoreTabScroll(cur);
       }
       this.masterUnlocked = true;
       this.lastActivityMs = Date.now();
       this.updateStatusBar();
       this.updateRulerAndIndicator();
       this.editor.focus();
+      if (cur) {
+        void this.checkExternalFileChange(cur);
+      }
+    });
+
+    void listen("sifreli://session-locked", () => {
+      void this.lockEditor(true);
+    });
+
+    window.addEventListener("focus", () => {
+      const cur = this.activeTab();
+      if (cur) {
+        void this.checkExternalFileChange(cur);
+      }
     });
 
     this.editor.view.scrollDOM.addEventListener("scroll", () => {
@@ -314,6 +332,58 @@ class SifreliApp {
     return normPath.startsWith(`${normArch}\\`);
   }
 
+  private isTabReadOnly(tab: TabDoc | null): boolean {
+    if (!tab) return false;
+    return this.isArchivedTab(tab) || Boolean(tab.readOnly);
+  }
+
+  private isPathInReadOnlySettings(filePath: string): boolean {
+    const target = filePath.toLowerCase();
+    return (this.settings.read_only_files || []).some(
+      (p) => p.toLowerCase() === target
+    );
+  }
+
+  private async toggleTabReadOnly(tab: TabDoc): Promise<void> {
+    if (this.isArchivedTab(tab)) {
+      this.toast.show(
+        "Archived files are always read-only until unarchived.",
+        "info",
+        3000
+      );
+      return;
+    }
+    tab.readOnly = !tab.readOnly;
+    tab.metadata.read_only = tab.readOnly;
+    if (tab.id === this.activeTabId) {
+      this.editor.setReadOnly(this.isTabReadOnly(tab));
+    }
+    if (tab.filePath) {
+      const target = tab.filePath.toLowerCase();
+      const list = (this.settings.read_only_files || []).filter(
+        (p) => p.toLowerCase() !== target
+      );
+      if (tab.readOnly) {
+        list.push(tab.filePath);
+      }
+      this.settings.read_only_files = list;
+      try {
+        await this.saveSettingsNow();
+      } catch {
+        // ignore transient save error
+      }
+    }
+    this.renderTabs();
+    this.updateStatusBar();
+    this.toast.show(
+      tab.readOnly
+        ? `'${this.tabName(tab)}' set to Read-Only.`
+        : `'${this.tabName(tab)}' is now editable.`,
+      "info",
+      2200
+    );
+  }
+
   private autoMasterActive(): boolean {
     return Boolean(
       this.settings.master_password_enabled &&
@@ -340,7 +410,22 @@ class SifreliApp {
     const cur = this.activeTab();
     if (cur) {
       cur.editorState = this.editor.getState();
+      cur.scrollTop = this.editor.view.scrollDOM.scrollTop;
+      cur.scrollLeft = this.editor.view.scrollDOM.scrollLeft;
     }
+  }
+
+  private restoreTabScroll(tab: TabDoc): void {
+    const top = tab.scrollTop ?? 0;
+    const left = tab.scrollLeft ?? 0;
+    this.editor.view.scrollDOM.scrollTop = top;
+    this.editor.view.scrollDOM.scrollLeft = left;
+    requestAnimationFrame(() => {
+      if (this.activeTabId !== tab.id) return;
+      this.editor.view.scrollDOM.scrollTop = top;
+      this.editor.view.scrollDOM.scrollLeft = left;
+      this.updateRulerAndIndicator();
+    });
   }
 
   public newTab(): TabDoc {
@@ -356,6 +441,7 @@ class SifreliApp {
       mtime: 0,
       fontZoom: this.settings.editor_font_zoom || 0,
       wordWrap: false,
+      readOnly: false,
       metadata: emptyFileMetadata(this.settings.default_author || ""),
       editorState: this.editor.createState(""),
     };
@@ -373,16 +459,18 @@ class SifreliApp {
     this.suppressingDirty = true;
     this.editor.setState(
       tab.editorState,
-      this.isArchivedTab(tab),
+      this.isTabReadOnly(tab),
       Boolean(tab.wordWrap)
     );
     this.suppressingDirty = false;
     this.renderTabs();
     this.applyEditorFont();
+    this.restoreTabScroll(tab);
     this.updateWindowTitle();
     this.updateStatusBar();
     this.editor.focus();
     void this.syncSessionFiles();
+    void this.checkExternalFileChange(tab);
   }
 
   private onActiveDocChanged(): void {
@@ -399,12 +487,15 @@ class SifreliApp {
     this.tabbarEl.innerHTML = "";
     for (const tab of this.tabs) {
       const isArch = this.isArchivedTab(tab);
+      const isRo = !isArch && Boolean(tab.readOnly);
       const btn = document.createElement("div");
-      btn.className = `tab-btn${tab.id === this.activeTabId ? " active" : ""}${isArch ? " archived" : ""}`;
+      btn.className = `tab-btn${tab.id === this.activeTabId ? " active" : ""}${isArch ? " archived" : ""}${isRo ? " readonly" : ""}`;
       btn.setAttribute("role", "tab");
       btn.title = isArch
         ? `${tab.filePath ?? this.tabName(tab)} (Archived — Read-Only)`
-        : tab.filePath ?? this.tabName(tab);
+        : isRo
+          ? `${tab.filePath ?? this.tabName(tab)} (Read-Only)`
+          : tab.filePath ?? this.tabName(tab);
 
       const prefix = tab.isModified ? "● " : "";
       const badge = isArch
@@ -417,6 +508,14 @@ class SifreliApp {
       const label = document.createElement("span");
       label.textContent = `${prefix}${badge}${this.tabName(tab)}`;
 
+      btn.appendChild(label);
+      if (isRo) {
+        const roTag = document.createElement("span");
+        roTag.className = "tab-ro-badge";
+        roTag.textContent = "RO";
+        btn.appendChild(roTag);
+      }
+
       const closeBtn = document.createElement("button");
       closeBtn.type = "button";
       closeBtn.className = "tab-close";
@@ -427,7 +526,6 @@ class SifreliApp {
         void this.closeTab(tab.id);
       });
 
-      btn.appendChild(label);
       btn.appendChild(closeBtn);
       btn.addEventListener("click", () => this.activateTab(tab.id));
       btn.addEventListener("contextmenu", (e) => {
@@ -486,10 +584,23 @@ class SifreliApp {
     addItem(
       "Save",
       () => void this.saveTab(tab, false),
-      isArch
+      this.isTabReadOnly(tab)
     );
     addItem("Save As...", () => void this.saveTab(tab, true));
+    addItem(
+      "Change Encryption Password...",
+      () => {
+        this.activateTab(tab.id);
+        void this.changeFileEncryptionPassword(tab);
+      },
+      !tab.filePath || !tab.isEncrypted || this.isTabReadOnly(tab)
+    );
     addSep();
+    addItem(
+      tab.readOnly && !isArch ? "✓ Read-Only" : "Read-Only",
+      () => void this.toggleTabReadOnly(tab),
+      isArch
+    );
     addItem("File Info...", () => {
       this.activateTab(tab.id);
       void this.openFileInfo();
@@ -635,14 +746,16 @@ class SifreliApp {
 
   private updateStatusBar(): void {
     const tab = this.activeTab();
+    const roSuffix =
+      tab && !this.isArchivedTab(tab) && tab.readOnly ? " — Read-Only" : "";
     if (!tab || !tab.filePath) {
-      this.statusDocEl.textContent = "New Document";
+      this.statusDocEl.textContent = `New Document${roSuffix}`;
     } else if (this.isArchivedTab(tab)) {
       this.statusDocEl.textContent = "📦 Archived (Read-Only)";
     } else if (tab.isEncrypted) {
-      this.statusDocEl.textContent = "🔒 Encrypted (.sifr)";
+      this.statusDocEl.textContent = `🔒 Encrypted (.sifr)${roSuffix}`;
     } else {
-      this.statusDocEl.textContent = "⚠ Unencrypted";
+      this.statusDocEl.textContent = `⚠ Unencrypted${roSuffix}`;
     }
 
     const masterEnabled =
@@ -878,6 +991,7 @@ class SifreliApp {
         mtime: 0,
         fontZoom: this.settings.editor_font_zoom || 0,
         wordWrap: false,
+        readOnly: false,
         metadata: emptyFileMetadata(),
         editorState: this.editor.createState(""),
       };
@@ -891,17 +1005,21 @@ class SifreliApp {
     tab.mtime = resp.mtime;
     tab.metadata = resp.metadata ?? emptyFileMetadata();
     tab.wordWrap = Boolean(tab.metadata.word_wrap);
-    const archivedReadOnly = this.isArchivedTab(tab);
+    tab.readOnly =
+      Boolean(tab.metadata.read_only) ||
+      this.isPathInReadOnlySettings(resp.path);
+    const effectiveReadOnly = this.isTabReadOnly(tab);
     tab.editorState = this.editor.createState(
       resp.content,
-      archivedReadOnly,
+      effectiveReadOnly,
       tab.wordWrap
     );
 
     this.activeTabId = tab.id;
     this.suppressingDirty = true;
-    this.editor.setState(tab.editorState, archivedReadOnly, tab.wordWrap);
+    this.editor.setState(tab.editorState, effectiveReadOnly, tab.wordWrap);
     this.suppressingDirty = false;
+    this.deletedNotifiedPaths.delete(resp.path.toLowerCase());
     this.renderTabs();
     this.updateWindowTitle();
     this.updateStatusBar();
@@ -922,6 +1040,20 @@ class SifreliApp {
         3800
       );
       return false;
+    }
+    if (!forceSaveAs && tab.readOnly) {
+      this.toast.show(
+        "This tab is Read-Only. Disable Read-Only or use Save As... to save.",
+        "info",
+        3800
+      );
+      return false;
+    }
+    if (!forceSaveAs && tab.filePath && tab.mtime > 0) {
+      const extStatus = await this.checkExternalFileChange(tab, true);
+      if (extStatus === "reloaded") {
+        return false;
+      }
     }
     this.saveActiveStateToTab();
     const enforce = Boolean(this.settings.enforce_encryption);
@@ -1027,10 +1159,12 @@ class SifreliApp {
             description: tab.metadata.description,
             tags: [...tab.metadata.tags],
             word_wrap: Boolean(tab.wordWrap),
+            read_only: Boolean(tab.readOnly),
           }
         : {
             ...tab.metadata,
             word_wrap: Boolean(tab.wordWrap),
+            read_only: Boolean(tab.readOnly),
           };
 
     try {
@@ -1062,8 +1196,9 @@ class SifreliApp {
       tab.isModified = false;
       tab.mtime = saveRes.mtime;
       tab.metadata = saveMeta;
+      this.deletedNotifiedPaths.delete(targetPath.toLowerCase());
       if (tab.id === this.activeTabId) {
-        this.editor.setReadOnly(this.isArchivedTab(tab));
+        this.editor.setReadOnly(this.isTabReadOnly(tab));
       }
       this.renderTabs();
       this.updateWindowTitle();
@@ -1308,6 +1443,21 @@ class SifreliApp {
         const cur = this.activeTab();
         if (cur) void this.saveTab(cur, true);
       });
+      const activeForFile = this.activeTab();
+      const canChangePwd = Boolean(
+        activeForFile &&
+          activeForFile.filePath &&
+          activeForFile.isEncrypted &&
+          !this.isTabReadOnly(activeForFile)
+      );
+      addItem(
+        "Change Encryption Password...",
+        "",
+        () => {
+          if (activeForFile) void this.changeFileEncryptionPassword(activeForFile);
+        },
+        !canChangePwd
+      );
       addSep();
       addItem("File Info...", "", () => void this.openFileInfo());
       addSep();
@@ -1632,6 +1782,19 @@ class SifreliApp {
       addMenuItem(drop, "Character Count...", "", () =>
         void this.showCharacterCount()
       );
+      addMenuSep(drop);
+      const curForRo = this.activeTab();
+      const isCurArch = this.isArchivedTab(curForRo);
+      addMenuItem(
+        drop,
+        "Read-Only",
+        "",
+        () => {
+          if (curForRo) void this.toggleTabReadOnly(curForRo);
+        },
+        !curForRo || isCurArch,
+        Boolean(curForRo && (isCurArch || curForRo.readOnly))
+      );
     });
 
     // --- Search menu ---
@@ -1909,6 +2072,219 @@ class SifreliApp {
     }
   }
 
+  private async checkExternalFileChange(
+    tab: TabDoc,
+    fromSave = false
+  ): Promise<"unchanged" | "reloaded" | "keep" | "missing"> {
+    if (
+      this.checkingExternalChange ||
+      this.isRestoringSession ||
+      this.lockScreen?.isLocked() ||
+      !tab.filePath ||
+      tab.mtime <= 0
+    ) {
+      return "unchanged";
+    }
+    if (!fromSave && document.querySelector(".modal-backdrop")) {
+      return "unchanged";
+    }
+    this.checkingExternalChange = true;
+    try {
+      const diskMtime = await invoke<number | null>("cmd_check_file_mtime", {
+        path: tab.filePath,
+      });
+      if (diskMtime === null) {
+        const key = tab.filePath.toLowerCase();
+        if (!this.deletedNotifiedPaths.has(key)) {
+          this.deletedNotifiedPaths.add(key);
+          tab.isModified = true;
+          this.renderTabs();
+          this.updateWindowTitle();
+          this.toast.show(
+            `'${this.tabName(tab)}' was removed or moved on disk. Save to recreate it.`,
+            "warning",
+            5200
+          );
+        }
+        return "missing";
+      }
+
+      this.deletedNotifiedPaths.delete(tab.filePath.toLowerCase());
+      if (diskMtime === tab.mtime) {
+        return "unchanged";
+      }
+
+      const warnUnsaved = tab.isModified
+        ? "\n\nWarning: You have unsaved changes in this tab that will be lost if you reload."
+        : "";
+      const reload = await showConfirmDialog(
+        "File Changed on Disk",
+        `'${this.tabName(tab)}' has been modified outside Sifreli Edit.${warnUnsaved}\n\nDo you want to reload it from disk?`,
+        "Reload",
+        "Keep Current"
+      );
+      if (reload) {
+        const ok = await this.reloadTabFromDisk(tab);
+        return ok ? "reloaded" : "keep";
+      }
+      tab.mtime = diskMtime;
+      return "keep";
+    } catch {
+      return "unchanged";
+    } finally {
+      this.checkingExternalChange = false;
+    }
+  }
+
+  private async reloadTabFromDisk(tab: TabDoc): Promise<boolean> {
+    if (!tab.filePath) return false;
+    const filePath = tab.filePath;
+    let resp = await invoke<OpenFileResponse>("cmd_open_file", {
+      tabId: tab.id,
+      path: filePath,
+      password: null,
+      useSessionPassword: true,
+    });
+
+    let masterFailed = false;
+    while (resp.status === "need_password" || resp.status === "wrong_password") {
+      if (resp.status === "need_password") {
+        masterFailed = resp.master_failed;
+      } else {
+        await showMessageDialog(
+          "Decryption Failed",
+          `Could not decrypt '${basename(filePath)}'.\n\nThe password is incorrect or the file has been tampered with.`
+        );
+      }
+      const prompt = masterFailed
+        ? `The Master Password could not decrypt '${basename(filePath)}'.\nEnter the file's password to reload:`
+        : `Enter the password to reload '${basename(filePath)}':`;
+      const dlg = await showPasswordDialog({
+        title: "Enter Password",
+        prompt,
+        confirm: false,
+        allowUseMaster: false,
+      });
+      if (!dlg.accepted) return false;
+
+      resp = await invoke<OpenFileResponse>("cmd_open_file", {
+        tabId: tab.id,
+        path: filePath,
+        password: dlg.password,
+        useSessionPassword: false,
+      });
+    }
+
+    if (resp.status !== "ok") {
+      const msg =
+        resp.status === "corrupted" || resp.status === "error"
+          ? resp.message
+          : "Could not reload file.";
+      await showMessageDialog(
+        "Reload Failed",
+        `Could not reload '${basename(filePath)}':\n${msg}`
+      );
+      return false;
+    }
+
+    tab.isEncrypted = resp.is_encrypted;
+    tab.usedMasterPassword = resp.used_master;
+    tab.isModified = false;
+    tab.mtime = resp.mtime;
+    tab.metadata = resp.metadata ?? emptyFileMetadata();
+    tab.wordWrap = Boolean(tab.metadata.word_wrap);
+    tab.readOnly =
+      Boolean(tab.metadata.read_only) ||
+      this.isPathInReadOnlySettings(resp.path);
+    const effectiveReadOnly = this.isTabReadOnly(tab);
+    tab.editorState = this.editor.createState(
+      resp.content,
+      effectiveReadOnly,
+      tab.wordWrap
+    );
+
+    if (tab.id === this.activeTabId) {
+      this.suppressingDirty = true;
+      this.editor.setState(tab.editorState, effectiveReadOnly, tab.wordWrap);
+      this.suppressingDirty = false;
+    }
+    this.renderTabs();
+    this.updateWindowTitle();
+    this.updateStatusBar();
+    this.toast.show(`Reloaded '${basename(filePath)}' from disk.`, "info", 2600);
+    return true;
+  }
+
+  private async changeFileEncryptionPassword(tab: TabDoc): Promise<void> {
+    if (!tab.filePath || !tab.isEncrypted || this.isTabReadOnly(tab)) return;
+    this.saveActiveStateToTab();
+
+    const dlg = await showPasswordDialog({
+      title: "Change Encryption Password",
+      prompt: `Enter and confirm a new password for '${basename(tab.filePath)}':`,
+      confirm: true,
+      allowUseMaster: this.masterUnlocked,
+    });
+    if (!dlg.accepted) return;
+
+    const content =
+      tab.id === this.activeTabId
+        ? this.editor.getText()
+        : tab.editorState.doc.toString();
+    const saveMeta = {
+      ...tab.metadata,
+      word_wrap: Boolean(tab.wordWrap),
+      read_only: Boolean(tab.readOnly),
+    };
+
+    try {
+      const saveRes = await invoke<SaveFileResponse>("cmd_save_file", {
+        tabId: tab.id,
+        path: tab.filePath,
+        content,
+        encrypted: true,
+        password: dlg.useMaster ? null : dlg.password,
+        useMaster: dlg.useMaster,
+        useSessionPassword: false,
+        backup: {
+          enabled: Boolean(this.settings.backup_on_save),
+          folder: this.settings.backup_folder || "",
+          suffix: this.settings.backup_filename_suffix || "",
+        },
+        metadata: saveMeta,
+        kdfPreset: this.settings.kdf_preset || "standard",
+      });
+      tab.usedMasterPassword = dlg.useMaster;
+      tab.isModified = false;
+      tab.mtime = saveRes.mtime;
+      tab.metadata = saveMeta;
+      this.renderTabs();
+      this.updateWindowTitle();
+      this.updateStatusBar();
+
+      if (saveRes.backup_error) {
+        this.toast.show(
+          `Password changed, but backup failed: ${saveRes.backup_error}`,
+          "warning",
+          5500
+        );
+      } else {
+        this.toast.show(
+          dlg.useMaster
+            ? `Re-encrypted '${basename(tab.filePath)}' with Master Password.`
+            : `Encryption password updated for '${basename(tab.filePath)}'.`,
+          "success",
+          3600
+        );
+      }
+    } catch (err) {
+      await showMessageDialog(
+        "Change Encryption Password",
+        `Could not re-encrypt '${basename(tab.filePath)}':\n${String(err)}`
+      );
+    }
+  }
+
   private async openFileInfo(): Promise<void> {
     const tab = this.activeTab();
     if (!tab) return;
@@ -1926,9 +2302,11 @@ class SifreliApp {
       prev.tags.length !== updated.tags.length ||
       prev.tags.some((t, i) => t !== updated.tags[i]);
     if (changed) {
-      if (this.isArchivedTab(tab)) {
+      if (this.isTabReadOnly(tab)) {
         this.toast.show(
-          "Archived files are read-only. Unarchive the file to edit File Info.",
+          this.isArchivedTab(tab)
+            ? "Archived files are read-only. Unarchive the file to edit File Info."
+            : "This tab is Read-Only. Disable Read-Only to edit File Info.",
           "info",
           3800
         );
@@ -2269,7 +2647,7 @@ class SifreliApp {
     this.editor.setWordWrap(tab.wordWrap);
     this.toolbar?.setWordWrapActive(tab.wordWrap);
     this.updateRulerAndIndicator();
-    if (tab.isEncrypted && !this.isArchivedTab(tab) && !tab.isModified) {
+    if (tab.isEncrypted && !this.isTabReadOnly(tab) && !tab.isModified) {
       tab.isModified = true;
       this.renderTabs();
       this.updateWindowTitle();
@@ -2707,16 +3085,19 @@ class SifreliApp {
     this.updateRulerAndIndicator();
   }
 
-  private async lockEditor(): Promise<void> {
+  private async lockEditor(fromBackendEvent = false): Promise<void> {
+    if (this.lockScreen?.isLocked()) return;
     if (
       !this.settings.master_password_enabled ||
       !this.settings.master_password_verifier
     ) {
-      this.toast.show(
-        "Enable Master Password in Settings → Security first.",
-        "warning",
-        3200
-      );
+      if (!fromBackendEvent) {
+        this.toast.show(
+          "Enable Master Password in Settings → Security first.",
+          "warning",
+          3200
+        );
+      }
       return;
     }
     this.closeAllMenus();
@@ -2737,7 +3118,9 @@ class SifreliApp {
     this.editor.setState(this.editor.createState("", true), true);
     this.suppressingDirty = false;
 
-    await invoke("cmd_lock_master");
+    if (!fromBackendEvent) {
+      await invoke("cmd_lock_master");
+    }
     this.masterUnlocked = false;
     this.updateStatusBar();
     this.lockScreen.lock(
@@ -2788,8 +3171,9 @@ class SifreliApp {
       mtime: 0,
       fontZoom: 0,
       wordWrap: false,
+      readOnly: true,
       metadata: emptyFileMetadata(),
-      editorState: this.editor.createState(text),
+      editorState: this.editor.createState(text, true),
       customTitle: "Keyboard Map",
     };
     this.tabs.push(tab);

@@ -5,11 +5,11 @@ pub mod settings;
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::State;
+use tauri::{Emitter, Manager, State};
 use zeroize::Zeroizing;
 
 use crate::crypto::{FileMetadata, MasterVerifier, CIPHER_NAME, KDF_NAME};
@@ -206,6 +206,9 @@ fn cmd_save_settings(
     new_settings
         .last_open_files
         .retain(|p| file_ops::is_safe_restore_path(p));
+    new_settings
+        .read_only_files
+        .retain(|p| file_ops::is_safe_restore_path(p));
     if new_settings
         .last_active_file
         .as_deref()
@@ -250,6 +253,7 @@ fn cmd_export_settings(
     export_settings.recent_files.clear();
     export_settings.last_open_files.clear();
     export_settings.last_active_file = None;
+    export_settings.read_only_files.clear();
     export_settings.sanitize_colors();
 
     let json = serde_json::to_string_pretty(&export_settings)
@@ -283,6 +287,7 @@ fn cmd_import_settings(path: String, state: State<'_, AppState>) -> Result<AppSe
     imported.recent_files.clear();
     imported.last_open_files.clear();
     imported.last_active_file = None;
+    imported.read_only_files.clear();
     imported.sanitize_colors();
     imported.backup_filename_suffix = imported
         .backup_filename_suffix
@@ -433,8 +438,30 @@ async fn cmd_unlock_master(
     Ok(ok)
 }
 
-#[tauri::command]
-fn cmd_lock_master(state: State<'_, AppState>) -> Result<(), String> {
+#[cfg(windows)]
+fn clear_windows_clipboard() {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard,
+    };
+    for _ in 0..5 {
+        // SAFETY: Passing NULL HWND to OpenClipboard associates it with the current task,
+        // and CloseClipboard is always called when OpenClipboard succeeds.
+        let opened = unsafe { OpenClipboard(std::ptr::null_mut()) };
+        if opened != 0 {
+            unsafe {
+                let _ = EmptyClipboard();
+                let _ = CloseClipboard();
+            }
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+#[cfg(not(windows))]
+fn clear_windows_clipboard() {}
+
+fn lock_app_state(state: &AppState, clear_clipboard: bool) -> Result<(), String> {
     {
         let mut l = state
             .locked
@@ -452,7 +479,128 @@ fn cmd_lock_master(state: State<'_, AppState>) -> Result<(), String> {
     if let Ok(mut map) = state.tab_passwords.lock() {
         map.clear();
     }
+    if clear_clipboard {
+        clear_windows_clipboard();
+    }
     Ok(())
+}
+
+#[cfg(windows)]
+static SESSION_APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
+
+#[cfg(windows)]
+fn handle_windows_session_lock(handle: &tauri::AppHandle) {
+    let cfg = settings::load_settings();
+    if !cfg.lock_on_windows_lock
+        || !cfg.master_password_enabled
+        || cfg.master_password_verifier.is_none()
+    {
+        return;
+    }
+    let state = handle.state::<AppState>();
+    let _ = lock_app_state(&state, cfg.clear_clipboard_on_lock);
+    let _ = handle.emit("sifreli://session-locked", ());
+}
+
+#[cfg(windows)]
+fn start_windows_session_watcher(handle: tauri::AppHandle) {
+    let _ = SESSION_APP_HANDLE.set(handle);
+    std::thread::spawn(|| {
+        use std::ptr;
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::System::RemoteDesktop::{
+            WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
+            TranslateMessage, HWND_MESSAGE, MSG, WM_WTSSESSION_CHANGE, WNDCLASSW,
+            WTS_SESSION_LOCK, WTS_SESSION_LOGOFF,
+        };
+
+        unsafe extern "system" fn wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_WTSSESSION_CHANGE {
+                let reason = wparam as u32;
+                if reason == WTS_SESSION_LOCK || reason == WTS_SESSION_LOGOFF {
+                    if let Some(app_handle) = SESSION_APP_HANDLE.get() {
+                        handle_windows_session_lock(app_handle);
+                    }
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        let class_name: Vec<u16> = "SifreliSessionWatcherClass\0".encode_utf16().collect();
+        unsafe {
+            let hinstance = GetModuleHandleW(ptr::null());
+            let wc = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinstance,
+                hIcon: ptr::null_mut(),
+                hCursor: ptr::null_mut(),
+                hbrBackground: ptr::null_mut(),
+                lpszMenuName: ptr::null(),
+                lpszClassName: class_name.as_ptr(),
+            };
+            let _ = RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                ptr::null_mut(),
+                hinstance,
+                ptr::null(),
+            );
+            if hwnd.is_null() {
+                return;
+            }
+            let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, hwnd, 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    });
+}
+
+#[tauri::command]
+fn cmd_lock_master(state: State<'_, AppState>) -> Result<(), String> {
+    let clear_cb = settings::load_settings().clear_clipboard_on_lock;
+    lock_app_state(&state, clear_cb)
+}
+
+#[tauri::command]
+fn cmd_check_file_mtime(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<Option<u64>, String> {
+    ensure_unlocked(&state)?;
+    if !file_ops::is_safe_restore_path(&path) {
+        return Err("Refusing to inspect unsafe or remote (UNC) path.".to_string());
+    }
+    let p = Path::new(path.trim());
+    let Ok(sym) = std::fs::symlink_metadata(p) else {
+        return Ok(None);
+    };
+    if sym.file_type().is_symlink() || !sym.is_file() {
+        return Ok(None);
+    }
+    Ok(Some(file_ops::file_mtime_secs(p)))
 }
 
 #[tauri::command]
@@ -482,6 +630,7 @@ async fn cmd_open_file(
     tab_id: String,
     path: String,
     password: Option<String>,
+    use_session_password: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<OpenFileResponse, String> {
     ensure_unlocked(&state)?;
@@ -491,7 +640,18 @@ async fn cmd_open_file(
         .map_err(|_| "State lock poisoned".to_string())?
         .clone();
 
-    let explicit_pw = password.map(Zeroizing::new);
+    let explicit_pw = if let Some(pw) = password {
+        Some(Zeroizing::new(pw))
+    } else if use_session_password.unwrap_or(false) {
+        state
+            .tab_passwords
+            .lock()
+            .map_err(|_| "State lock poisoned".to_string())?
+            .get(&tab_id)
+            .cloned()
+    } else {
+        None
+    };
     let explicit_for_store = explicit_pw.clone();
     let master_for_store = master_clone.clone();
     let path_clone = path.clone();
@@ -831,6 +991,11 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(AppState::default())
+        .setup(|app| {
+            #[cfg(windows)]
+            start_windows_session_watcher(app.handle().clone());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_app_info,
             cmd_load_settings,
@@ -839,6 +1004,7 @@ pub fn run() {
             cmd_import_settings,
             cmd_get_cli_files,
             cmd_filter_existing_files,
+            cmd_check_file_mtime,
             cmd_get_master_unlocked,
             cmd_set_master_password,
             cmd_unlock_master,

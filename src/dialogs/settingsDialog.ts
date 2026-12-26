@@ -786,6 +786,14 @@ export function showSettingsDialog(
               <input type="checkbox" class="sec-matrix" />
               Show Matrix digital rain animation on lock screen
             </label>
+            <label class="cb-label" style="margin-top:4px">
+              <input type="checkbox" class="sec-clearclip" />
+              Clear clipboard when locking editor
+            </label>
+            <label class="cb-label" style="margin-top:4px">
+              <input type="checkbox" class="sec-winlock" />
+              Lock editor when Windows session locks (Win+L)
+            </label>
           </div>
           <div class="settings-group">
             <div class="settings-group-title">Quick Insert Password</div>
@@ -805,6 +813,8 @@ export function showSettingsDialog(
         const kdfNote = contentEl.querySelector(".sec-kdf-note") as HTMLDivElement;
         const autoLockEl = contentEl.querySelector(".sec-autolock") as HTMLInputElement;
         const matrixCb = contentEl.querySelector(".sec-matrix") as HTMLInputElement;
+        const clearClipCb = contentEl.querySelector(".sec-clearclip") as HTMLInputElement;
+        const winLockCb = contentEl.querySelector(".sec-winlock") as HTMLInputElement;
         const quickPwdLenEl = contentEl.querySelector(".sec-qplen") as HTMLInputElement;
 
         const syncMasterUi = () => {
@@ -945,6 +955,16 @@ export function showSettingsDialog(
         matrixCb.checked = draft.lock_screen_matrix_rain !== false;
         matrixCb.addEventListener("change", () => {
           draft.lock_screen_matrix_rain = matrixCb.checked;
+        });
+
+        clearClipCb.checked = draft.clear_clipboard_on_lock !== false;
+        clearClipCb.addEventListener("change", () => {
+          draft.clear_clipboard_on_lock = clearClipCb.checked;
+        });
+
+        winLockCb.checked = draft.lock_on_windows_lock !== false;
+        winLockCb.addEventListener("change", () => {
+          draft.lock_on_windows_lock = winLockCb.checked;
         });
 
         quickPwdLenEl.value = String(
