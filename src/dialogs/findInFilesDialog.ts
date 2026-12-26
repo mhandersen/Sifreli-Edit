@@ -1,5 +1,4 @@
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
 import { SifreliEditor } from "../editor";
 import type { FileMetadata } from "../types";
 import { constrainFloatingToViewport, makeDraggable } from "./findReplaceDialog";
@@ -97,7 +96,7 @@ export class FindInFilesPanel {
         </div>
         <div class="form-row fif-folder-row" style="display:none">
           <label class="form-label">Folder:</label>
-          <input type="text" class="text-input fif-folder" autocomplete="off" />
+          <input type="text" class="text-input fif-folder" autocomplete="off" readonly placeholder="Click Browse... to select a folder" />
           <button type="button" class="btn fif-browse">Browse...</button>
         </div>
         <div class="checkbox-row">
@@ -139,13 +138,16 @@ export class FindInFilesPanel {
     });
 
     this.root.querySelector(".fif-browse")!.addEventListener("click", async () => {
-      const picked = await open({
-        directory: true,
-        multiple: false,
-        title: "Select Folder to Search",
-      });
-      if (typeof picked === "string") {
-        this.folderInput.value = picked;
+      try {
+        const picked = await invoke<string | null>("cmd_pick_folder", {
+          title: "Select Folder to Search",
+          defaultPath: this.folderInput.value.trim() || null,
+        });
+        if (picked) {
+          this.folderInput.value = picked;
+        }
+      } catch (err) {
+        await showMessageDialog("Find in Files", String(err));
       }
     });
 
@@ -207,6 +209,15 @@ export class FindInFilesPanel {
   }
 
   public hide(): void {
+    this.root.classList.add("hidden");
+  }
+
+  public clearAndHide(): void {
+    this.entries = [];
+    this.selectedIdx = -1;
+    this.listEl.innerHTML = "";
+    this.summaryEl.textContent = "";
+    this.queryInput.value = "";
     this.root.classList.add("hidden");
   }
 

@@ -1,8 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { showAboutDialog } from "./dialogs/aboutDialog";
 import {
   formatTimestamp,
@@ -1491,19 +1489,21 @@ class SifreliApp {
   // ---------------------------------------------------------------------------
 
   public async openFilePicker(): Promise<void> {
-    const selected = await openDialog({
-      title: "Open File",
-      multiple: true,
-      filters: [
-        { name: "Encrypted Text (*.sifr)", extensions: ["sifr"] },
-        { name: "Text Files (*.txt)", extensions: ["txt"] },
-        { name: "All Files", extensions: ["*"] },
-      ],
-    });
-    if (!selected) return;
-    const paths = Array.isArray(selected) ? selected : [selected];
-    for (const p of paths) {
-      await this.openFilePath(p);
+    try {
+      const paths = await invoke<string[]>("cmd_pick_open_files", {
+        title: "Open File",
+        multiple: true,
+        filters: [
+          { name: "Encrypted Text (*.sifr)", extensions: ["sifr"] },
+          { name: "Text Files (*.txt)", extensions: ["txt"] },
+          { name: "All Files", extensions: ["*"] },
+        ],
+      });
+      for (const p of paths) {
+        await this.openFilePath(p);
+      }
+    } catch (err) {
+      await showMessageDialog("Open File", String(err));
     }
   }
 
@@ -1691,13 +1691,20 @@ class SifreliApp {
             { name: "Text Files (*.txt)", extensions: ["txt"] },
             { name: "All Files", extensions: ["*"] },
           ];
-      const chosen = await saveDialog({
-        title: forceSaveAs ? "Save File As" : "Save File",
-        defaultPath,
-        filters,
-      });
+      let chosen: string | null = null;
+      try {
+        chosen = await invoke<string | null>("cmd_pick_save_file", {
+          title: forceSaveAs ? "Save File As" : "Save File",
+          defaultPath,
+          filters,
+          enforceSifr: enforce,
+        });
+      } catch (err) {
+        await showMessageDialog("Save File", String(err));
+        return false;
+      }
       if (!chosen) return false;
-      targetPath = enforce ? withSifrExt(chosen) : chosen;
+      targetPath = chosen;
     }
 
     if (!targetPath) return false;
@@ -1786,11 +1793,6 @@ class SifreliApp {
         password: explicitPassword,
         useMaster,
         useSessionPassword,
-        backup: {
-          enabled: Boolean(this.settings.backup_on_save),
-          folder: this.settings.backup_folder || "",
-          suffix: this.settings.backup_filename_suffix || "",
-        },
         metadata: saveMeta,
         kdfPreset: this.settings.kdf_preset || "standard",
       });
@@ -2694,12 +2696,12 @@ class SifreliApp {
     addTopMenu("help", "Help", (drop) => {
       drop.innerHTML = "";
       addMenuItem(drop, "Online User Manual", "F1", () =>
-        void openUrl("https://sifreliedit.com/manual/")
+        void invoke("cmd_open_help_link", { target: "manual" })
       );
       addMenuItem(drop, "Keyboard Map", "", () => this.openKeyboardMapTab());
       addMenuSep(drop);
       addMenuItem(drop, "Check Latest Version", "", () =>
-        void openUrl("https://sifreliedit.com/")
+        void invoke("cmd_open_help_link", { target: "website" })
       );
       addMenuItem(drop, "About Sifreli...", "", () => void showAboutDialog());
     });
@@ -2936,11 +2938,6 @@ class SifreliApp {
         password: dlg.useMaster ? null : dlg.password,
         useMaster: dlg.useMaster,
         useSessionPassword: false,
-        backup: {
-          enabled: Boolean(this.settings.backup_on_save),
-          folder: this.settings.backup_folder || "",
-          suffix: this.settings.backup_filename_suffix || "",
-        },
         metadata: saveMeta,
         kdfPreset: this.settings.kdf_preset || "standard",
       });
@@ -3720,10 +3717,11 @@ class SifreliApp {
           const filters = entry.is_encrypted
             ? [{ name: "Encrypted Text (*.sifr)", extensions: ["sifr"] }]
             : [{ name: "Text Files (*.txt)", extensions: ["txt"] }];
-          const chosen = await saveDialog({
+          const chosen = await invoke<string | null>("cmd_pick_save_file", {
             title: "Choose Restore Location",
             defaultPath: defPath,
             filters,
+            enforceSifr: entry.is_encrypted,
           });
           if (!chosen) return false;
           targetOverride = chosen;
@@ -3807,8 +3805,8 @@ class SifreliApp {
       return;
     }
     this.closeAllMenus();
-    this.findReplacePanel.hide();
-    this.findInFilesPanel.hide();
+    this.findReplacePanel.clearAndHide();
+    this.findInFilesPanel.clearAndHide();
     // Dismiss any open modal dialogs (even nested ones) and remove any hidden print iframe
     document.getElementById("sifreliPrintFrame")?.remove();
     for (let pass = 0; pass < 3; pass++) {
@@ -3928,7 +3926,7 @@ class SifreliApp {
       // Function keys (with or without modifiers)
       if (e.key === "F1" && !e.ctrlKey && !e.shiftKey && !e.altKey) {
         e.preventDefault();
-        void openUrl("https://sifreliedit.com/manual/");
+        void invoke("cmd_open_help_link", { target: "manual" });
         return;
       }
       if (e.key === "F2") {
@@ -4095,9 +4093,12 @@ class SifreliApp {
     void getCurrentWindow().onDragDropEvent((event) => {
       if (this.lockScreen?.isLocked()) return;
       if (event.payload.type === "drop") {
-        for (const p of event.payload.paths) {
-          void this.openFilePath(p);
-        }
+        const paths = [...event.payload.paths];
+        void (async () => {
+          for (const p of paths) {
+            await this.openFilePath(p);
+          }
+        })();
       }
     });
   }

@@ -1,5 +1,4 @@
 import { invoke } from "@tauri-apps/api/core";
-import { openUrl } from "@tauri-apps/plugin-opener";
 
 interface AppInfo {
   name: string;
@@ -72,11 +71,11 @@ export async function showAboutDialog(): Promise<void> {
 
     dlg.querySelector(".ab-web")!.addEventListener("click", (e) => {
       e.preventDefault();
-      void openUrl(info.website);
+      void invoke("cmd_open_help_link", { target: "website" });
     });
     dlg.querySelector(".ab-lic")!.addEventListener("click", (e) => {
       e.preventDefault();
-      void openUrl(info.license_url);
+      void invoke("cmd_open_help_link", { target: "license" });
     });
     dlg.querySelector(".ab-x")!.addEventListener("click", finish);
     dlg.querySelector(".ab-ok")!.addEventListener("click", finish);

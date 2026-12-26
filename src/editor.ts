@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import {
   copyLineDown as cmCopyLineDown,
   defaultKeymap,
@@ -733,6 +734,12 @@ export class SifreliEditor {
   }
 
   private async writeClipboardText(text: string): Promise<void> {
+    try {
+      await invoke("cmd_copy_sensitive_text", { text });
+      return;
+    } catch {
+      // Fallback if Win32 clipboard command is unavailable
+    }
     try {
       await navigator.clipboard.writeText(text);
     } catch {

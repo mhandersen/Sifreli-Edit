@@ -111,8 +111,17 @@ fn dpapi_unprotect(b64: &str) -> Result<Zeroizing<Vec<u8>>, String> {
             &mut out_blob,
         )
     };
-    if ok == 0 || (out_blob.cbData > 0 && out_blob.pbData.is_null()) {
+    if ok == 0 {
         return Err("Windows DPAPI CryptUnprotectData failed.".to_string());
+    }
+    if out_blob.pbData.is_null() {
+        return Err("Windows DPAPI returned null plaintext buffer.".to_string());
+    }
+    if out_blob.cbData == 0 {
+        unsafe {
+            LocalFree(out_blob.pbData as *mut core::ffi::c_void);
+        }
+        return Err("Windows DPAPI returned empty plaintext buffer.".to_string());
     }
 
     let plain = unsafe {
@@ -120,9 +129,7 @@ fn dpapi_unprotect(b64: &str) -> Result<Zeroizing<Vec<u8>>, String> {
             std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
         let copied = Zeroizing::new(out_slice.to_vec());
         out_slice.zeroize();
-        if !out_blob.pbData.is_null() {
-            LocalFree(out_blob.pbData as *mut core::ffi::c_void);
-        }
+        LocalFree(out_blob.pbData as *mut core::ffi::c_void);
         copied
     };
     Ok(plain)
@@ -300,7 +307,39 @@ impl AppSettings {
     }
 }
 
+#[cfg(windows)]
+fn roaming_appdata_dir() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::ptr;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_RoamingAppData, SHGetKnownFolderPath};
+
+    let mut raw_ptr: *mut u16 = ptr::null_mut();
+    // SAFETY: FOLDERID_RoamingAppData is a valid static GUID, `raw_ptr` receives a
+    // CoTaskMem-allocated null-terminated UTF-16 string freed via CoTaskMemFree.
+    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_RoamingAppData, 0, ptr::null_mut(), &mut raw_ptr) };
+    if hr != 0 || raw_ptr.is_null() {
+        return None;
+    }
+    let path = unsafe {
+        let mut len = 0usize;
+        while *raw_ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(raw_ptr, len);
+        let os = OsString::from_wide(slice);
+        CoTaskMemFree(raw_ptr as *const core::ffi::c_void);
+        PathBuf::from(os)
+    };
+    Some(path)
+}
+
 pub fn settings_path() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(roaming) = roaming_appdata_dir() {
+        return roaming.join("Sifreli").join("settings.json");
+    }
     if let Ok(appdata) = std::env::var("APPDATA") {
         PathBuf::from(appdata).join("Sifreli").join("settings.json")
     } else if let Ok(home) = std::env::var("HOME") {
@@ -347,11 +386,15 @@ fn encode_settings_json(settings: &AppSettings) -> Result<String, String> {
 }
 
 pub fn load_settings() -> AppSettings {
+    const MAX_SETTINGS_BYTES: u64 = 1024 * 1024; // 1 MiB
     let path = settings_path();
-    let Ok(raw) = fs::read_to_string(&path) else {
+    let Ok(raw_bytes) = crate::file_ops::read_file_capped(&path, MAX_SETTINGS_BYTES) else {
         return AppSettings::default();
     };
-    let (settings, needs_migration) = decode_settings_json(&raw);
+    let Ok(raw) = std::str::from_utf8(&raw_bytes) else {
+        return AppSettings::default();
+    };
+    let (settings, needs_migration) = decode_settings_json(raw);
     if needs_migration {
         let _ = save_settings(&settings);
     }
@@ -421,5 +464,10 @@ mod tests {
         let tampered_json = serde_json::to_string(&val).unwrap();
         let (tampered_loaded, _) = decode_settings_json(&tampered_json);
         assert!(tampered_loaded.master_password_verifier.is_none());
+
+        // Valid DPAPI blob sealing 0 bytes must return Err cleanly (no UB/panic)
+        if let Ok(empty_sealed) = dpapi_protect(b"") {
+            assert!(dpapi_unprotect(&empty_sealed).is_err());
+        }
     }
 }

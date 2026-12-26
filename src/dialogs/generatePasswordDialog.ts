@@ -1,3 +1,5 @@
+import { invoke } from "@tauri-apps/api/core";
+
 export interface PasswordGenOptions {
   length: number;
   uppercase: boolean;
@@ -382,7 +384,11 @@ export function showGeneratePasswordDialog(): Promise<string | null> {
       const val = outEl.value;
       if (!val) return;
       try {
-        await navigator.clipboard.writeText(val);
+        try {
+          await invoke("cmd_copy_sensitive_text", { text: val });
+        } catch {
+          await navigator.clipboard.writeText(val);
+        }
         copyBtn.textContent = "Copied!";
         setTimeout(() => {
           copyBtn.textContent = "Copy";

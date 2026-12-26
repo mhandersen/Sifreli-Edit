@@ -1,6 +1,6 @@
 //! Async file I/O, encrypted open/save, and CLI file helpers.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,9 +17,74 @@ pub const MAX_SCAN_FILE_BYTES: u64 = 25 * 1024 * 1024; // 25 MiB
 /// Windows executable, script, shortcut, and autorun file extensions that Sifreli Edit
 /// must never write via Save, Backup, Archive, or Unarchive.
 const BLOCKED_SAVE_EXTENSIONS: &[&str] = &[
-    "exe", "dll", "sys", "drv", "ocx", "cpl", "bat", "cmd", "ps1", "psm1", "psd1", "vbs", "vbe",
-    "js", "jse", "wsf", "wsh", "hta", "scr", "msi", "msp", "lnk", "url", "scf", "reg", "com",
-    "pif", "inf", "chm",
+    "exe",
+    "dll",
+    "sys",
+    "drv",
+    "ocx",
+    "cpl",
+    "bat",
+    "cmd",
+    "ps1",
+    "psm1",
+    "psd1",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "wsf",
+    "wsh",
+    "hta",
+    "scr",
+    "msi",
+    "msp",
+    "lnk",
+    "url",
+    "scf",
+    "reg",
+    "com",
+    "pif",
+    "inf",
+    "chm",
+    "msc",
+    "sct",
+    "wsc",
+    "jar",
+    "py",
+    "pyw",
+    "rb",
+    "pl",
+    "sh",
+    "ahk",
+    "appref-ms",
+    "settingcontent-ms",
+    "library-ms",
+    "searchconnector-ms",
+    "website",
+    "diagcab",
+    "xsl",
+    "xslt",
+    "application",
+    "gadget",
+    "iso",
+    "vhd",
+    "vhdx",
+    "img",
+];
+
+/// Sensitive dotfiles and OS config filenames that must never be overwritten via editor save.
+const BLOCKED_SAVE_FILENAMES: &[&str] = &[
+    "desktop.ini",
+    ".gitconfig",
+    ".npmrc",
+    ".yarnrc",
+    ".yarnrc.yml",
+    "authorized_keys",
+    "id_rsa",
+    "id_ed25519",
+    ".bashrc",
+    ".zshrc",
+    ".profile",
 ];
 
 fn is_win32_reserved_device_name(name: &str) -> bool {
@@ -115,10 +180,33 @@ fn has_strict_local_disk_components(path_str: &str, require_leaf: bool) -> bool 
     !require_leaf || normal_count >= 1
 }
 
+/// Walks every existing ancestor component of `path` using `symlink_metadata`
+/// (which inspects reparse points locally without traversing them) and rejects
+/// any symbolic link or NTFS directory junction BEFORE `canonicalize` or `File::open`
+/// can traverse into a remote UNC share or restricted location.
+pub fn reject_ancestor_symlinks(path: &Path) -> Result<(), String> {
+    let mut current = PathBuf::new();
+    for comp in path.components() {
+        current.push(comp);
+        if matches!(comp, Component::Normal(_)) {
+            if let Ok(meta) = fs::symlink_metadata(&current) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Refusing to traverse symbolic link or junction '{}'.",
+                        current.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Verifies that an existing directory's canonicalized target still resides on a
 /// local disk drive (blocking NTFS directory junctions / symlinks that redirect
 /// to a remote UNC share).
 pub fn ensure_canonical_local_dir(dir: &Path) -> Result<PathBuf, String> {
+    reject_ancestor_symlinks(dir)?;
     let canon = fs::canonicalize(dir)
         .map_err(|e| format!("Could not resolve directory '{}': {e}", dir.display()))?;
     #[cfg(windows)]
@@ -169,6 +257,9 @@ pub fn resolves_to_settings_file(path: &Path) -> bool {
             .to_string_lossy()
             .eq_ignore_ascii_case(&s_name.to_string_lossy())
         {
+            if reject_ancestor_symlinks(p_parent_eff).is_err() {
+                return true;
+            }
             if let (Ok(cp), Ok(cs)) = (
                 fs::canonicalize(p_parent_eff),
                 fs::canonicalize(s_parent),
@@ -187,27 +278,52 @@ pub fn resolves_to_settings_file(path: &Path) -> bool {
 }
 
 /// Reads at most `max_bytes` from `path` on a single opened handle (`Read::take`),
-/// rejecting symbolic links and eliminating metadata-to-read TOCTOU size races.
+/// rejecting ancestor and leaf symbolic links/junctions and checking metadata on
+/// the opened handle to eliminate metadata-to-read TOCTOU races.
 pub fn read_file_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let sym_meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if sym_meta.file_type().is_symlink() {
+    reject_ancestor_symlinks(path)?;
+
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|e| e.to_string())?
+    };
+
+    #[cfg(not(windows))]
+    let file = {
+        let sym_meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        if sym_meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to read symbolic link '{}'.",
+                path.display()
+            ));
+        }
+        std::fs::File::open(path).map_err(|e| e.to_string())?
+    };
+
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() {
         return Err(format!(
             "Refusing to read symbolic link '{}'.",
             path.display()
         ));
     }
-    if !sym_meta.is_file() {
+    if !meta.is_file() {
         return Err(format!("'{}' is not a regular file.", path.display()));
     }
-    if sym_meta.len() > max_bytes {
+    if meta.len() > max_bytes {
         return Err(format!(
             "File exceeds maximum supported size ({} MiB).",
             max_bytes / (1024 * 1024)
         ));
     }
 
-    let file = File::open(path).map_err(|e| e.to_string())?;
-    let cap_hint = usize::try_from(sym_meta.len()).unwrap_or(0).min(1024 * 1024);
+    let cap_hint = usize::try_from(meta.len()).unwrap_or(0).min(1024 * 1024);
     let mut buf = Vec::with_capacity(cap_hint);
     file.take(max_bytes + 1)
         .read_to_end(&mut buf)
@@ -239,23 +355,42 @@ pub fn is_safe_local_dir(dir_str: &str) -> bool {
 
 /// Validates that `path_str` is a safe local disk file path (not UNC, traversal, ADS,
 /// reserved device, or `settings.json`) and does not target a blocked Windows executable,
-/// script, shortcut, or autorun extension.
+/// script, shortcut, autorun extension, sensitive dotfile, Startup folder, or `.ssh/config`.
 pub fn validate_user_save_target(path_str: &str) -> Result<(), String> {
     if !is_safe_restore_path(path_str) {
         return Err(
             "Refusing to write to an unsafe, reserved, or remote (UNC) path.".to_string(),
         );
     }
-    if let Some(ext) = Path::new(path_str.trim())
-        .extension()
-        .and_then(|e| e.to_str())
-    {
+    let p = Path::new(path_str.trim());
+    if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
         let lower = ext.to_ascii_lowercase();
         if BLOCKED_SAVE_EXTENSIONS.contains(&lower.as_str()) {
             return Err(format!(
                 "Refusing to write executable or script file extension '.{lower}'."
             ));
         }
+    }
+    if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+        let lower_name = fname.to_ascii_lowercase();
+        if BLOCKED_SAVE_FILENAMES.contains(&lower_name.as_str()) {
+            return Err(format!(
+                "Refusing to write sensitive system or configuration file '{fname}'."
+            ));
+        }
+        // Block ~/.ssh/config specifically
+        if lower_name == "config"
+            && p.parent()
+                .and_then(|par| par.file_name())
+                .and_then(|n| n.to_str())
+                .is_some_and(|d| d.eq_ignore_ascii_case(".ssh"))
+        {
+            return Err("Refusing to write SSH configuration file.".to_string());
+        }
+    }
+    let norm_lower = path_str.trim().replace('/', "\\").to_ascii_lowercase();
+    if norm_lower.contains("\\start menu\\programs\\startup\\") {
+        return Err("Refusing to write into Windows Startup folder.".to_string());
     }
     Ok(())
 }
@@ -970,6 +1105,9 @@ pub fn unarchive_file_blocking(
     }
 
     let target_path = Path::new(&target_str);
+    if same_local_path(archive_path_str, &target_str) {
+        return Err("Restore destination cannot be the same file as the archived copy.".to_string());
+    }
     if target_path.exists() && !overwrite {
         let existing_mtime = file_mtime_secs(target_path);
         return Ok(UnarchiveFileResponse::Exists {
@@ -1497,6 +1635,17 @@ mod tests {
         // Suffix ".bat" on extensionless file "readme" -> rejected
         let no_ext = base.join("readme");
         assert!(build_backup_path(&no_ext, base.to_str().unwrap(), ".bat").is_err());
+
+        // Newly blocked extensions, dotfiles, SSH config, and Windows Startup folder
+        assert!(validate_user_save_target(base.join("script.pyw").to_str().unwrap()).is_err());
+        assert!(validate_user_save_target(base.join("snapin.msc").to_str().unwrap()).is_err());
+        assert!(validate_user_save_target(base.join("desktop.ini").to_str().unwrap()).is_err());
+        assert!(validate_user_save_target(base.join(".gitconfig").to_str().unwrap()).is_err());
+        assert!(validate_user_save_target(r"C:\Users\demo\.ssh\config").is_err());
+        assert!(validate_user_save_target(
+            r"C:\Users\demo\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\note.txt"
+        )
+        .is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

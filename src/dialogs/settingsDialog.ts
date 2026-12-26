@@ -1,5 +1,4 @@
 import { invoke } from "@tauri-apps/api/core";
-import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   THEMES,
   THEME_DESCRIPTIONS,
@@ -164,13 +163,14 @@ export function showSettingsDialog(
         const transferMsg = contentEl.querySelector(".st-transfer-msg") as HTMLDivElement;
 
         contentEl.querySelector(".st-export")!.addEventListener("click", async () => {
-          const dest = await saveDialog({
-            title: "Export Settings",
-            defaultPath: "sifreli-edit-settings.json",
-            filters: [{ name: "JSON Files (*.json)", extensions: ["json"] }],
-          });
-          if (!dest) return;
           try {
+            const dest = await invoke<string | null>("cmd_pick_save_file", {
+              title: "Export Settings",
+              defaultPath: "sifreli-edit-settings.json",
+              filters: [{ name: "JSON Files (*.json)", extensions: ["json"] }],
+              enforceSifr: false,
+            });
+            if (!dest) return;
             await invoke("cmd_export_settings", {
               path: dest,
               exportSettings: draft,
@@ -182,13 +182,14 @@ export function showSettingsDialog(
         });
 
         contentEl.querySelector(".st-import")!.addEventListener("click", async () => {
-          const src = await openDialog({
-            title: "Import Settings",
-            multiple: false,
-            filters: [{ name: "JSON Files (*.json)", extensions: ["json"] }],
-          });
-          if (typeof src !== "string" || !src) return;
           try {
+            const picked = await invoke<string[]>("cmd_pick_open_files", {
+              title: "Import Settings",
+              multiple: false,
+              filters: [{ name: "JSON Files (*.json)", extensions: ["json"] }],
+            });
+            const src = picked[0];
+            if (!src) return;
             const imported = await invoke<AppSettings>("cmd_import_settings", {
               path: src,
             });
@@ -579,8 +580,9 @@ export function showSettingsDialog(
             <div class="settings-group-title">Working Folder</div>
             <div class="form-row">
               <label class="form-label" style="width:140px">Working folder:</label>
-              <input type="text" class="text-input fl-work-folder" placeholder="Optional default folder when saving new files" style="flex:1" />
+              <input type="text" class="text-input fl-work-folder" readonly placeholder="Optional default folder when saving new files" style="flex:1" />
               <button type="button" class="btn btn-sm fl-work-browse">Browse...</button>
+              <button type="button" class="btn btn-sm fl-work-clear">Clear</button>
             </div>
             <div class="muted-line">Used as the default location in the Save dialog when saving a new file.</div>
           </div>
@@ -593,8 +595,9 @@ export function showSettingsDialog(
             <div class="fl-backup-opts" style="display:flex;flex-direction:column;gap:8px;margin-top:6px">
               <div class="form-row">
                 <label class="form-label" style="width:140px">Backup folder:</label>
-                <input type="text" class="text-input fl-backup-folder" placeholder="e.g. C:\\Dropbox\\SifreliEdit-Backup" style="flex:1" />
+                <input type="text" class="text-input fl-backup-folder" readonly placeholder="e.g. C:\\Dropbox\\SifreliEdit-Backup" style="flex:1" />
                 <button type="button" class="btn btn-sm fl-backup-browse">Browse...</button>
+                <button type="button" class="btn btn-sm fl-backup-clear">Clear</button>
               </div>
               <div class="form-row">
                 <label class="form-label" style="width:140px">Append to filename:</label>
@@ -607,8 +610,9 @@ export function showSettingsDialog(
             <div class="settings-group-title">Archive</div>
             <div class="form-row">
               <label class="form-label" style="width:140px">Archive folder:</label>
-              <input type="text" class="text-input fl-arch-folder" placeholder="Folder where archived files are stored" style="flex:1" />
+              <input type="text" class="text-input fl-arch-folder" readonly placeholder="Folder where archived files are stored" style="flex:1" />
               <button type="button" class="btn btn-sm fl-arch-browse">Browse...</button>
+              <button type="button" class="btn btn-sm fl-arch-clear">Clear</button>
             </div>
             <label class="cb-label" style="margin-top:4px">
               <input type="checkbox" class="fl-arch-move" />
@@ -636,27 +640,32 @@ export function showSettingsDialog(
 
         const workFolder = contentEl.querySelector(".fl-work-folder") as HTMLInputElement;
         const workBrowse = contentEl.querySelector(".fl-work-browse") as HTMLButtonElement;
+        const workClear = contentEl.querySelector(".fl-work-clear") as HTMLButtonElement;
         workFolder.value = draft.working_folder || "";
-        workFolder.addEventListener("input", () => {
-          draft.working_folder = workFolder.value;
-        });
         workBrowse.addEventListener("click", async () => {
-          const picked = await openDialog({
-            directory: true,
-            multiple: false,
-            defaultPath: workFolder.value.trim() || undefined,
-            title: "Select Working Folder",
-          });
-          if (typeof picked === "string" && picked) {
-            draft.working_folder = picked;
-            workFolder.value = picked;
+          try {
+            const picked = await invoke<string | null>("cmd_pick_folder", {
+              title: "Select Working Folder",
+              defaultPath: workFolder.value.trim() || null,
+            });
+            if (picked) {
+              draft.working_folder = picked;
+              workFolder.value = picked;
+            }
+          } catch (err) {
+            await showMessageDialog("Working Folder", String(err));
           }
+        });
+        workClear.addEventListener("click", () => {
+          draft.working_folder = "";
+          workFolder.value = "";
         });
 
         const bkCb = contentEl.querySelector(".fl-backup-on") as HTMLInputElement;
         const bkOpts = contentEl.querySelector(".fl-backup-opts") as HTMLDivElement;
         const bkFolder = contentEl.querySelector(".fl-backup-folder") as HTMLInputElement;
         const bkBrowse = contentEl.querySelector(".fl-backup-browse") as HTMLButtonElement;
+        const bkClear = contentEl.querySelector(".fl-backup-clear") as HTMLButtonElement;
         const bkSuffix = contentEl.querySelector(".fl-backup-suffix") as HTMLInputElement;
         const bkPreview = contentEl.querySelector(".fl-backup-preview") as HTMLDivElement;
 
@@ -669,6 +678,7 @@ export function showSettingsDialog(
           bkOpts.style.opacity = enabled ? "1" : "0.5";
           bkFolder.disabled = !enabled;
           bkBrowse.disabled = !enabled;
+          bkClear.disabled = !enabled;
           bkSuffix.disabled = !enabled;
           const safeSuffix = (draft.backup_filename_suffix || "").replace(
             /[\\/:*?"<>|]/g,
@@ -686,38 +696,39 @@ export function showSettingsDialog(
           draft.backup_on_save = bkCb.checked;
           syncBackupUi();
         });
-        bkFolder.addEventListener("input", () => {
-          draft.backup_folder = bkFolder.value;
-          syncBackupUi();
-        });
         bkSuffix.addEventListener("input", () => {
           draft.backup_filename_suffix = bkSuffix.value;
           syncBackupUi();
         });
         bkBrowse.addEventListener("click", async () => {
-          const picked = await openDialog({
-            directory: true,
-            multiple: false,
-            defaultPath: bkFolder.value.trim() || undefined,
-            title: "Select Backup Folder",
-          });
-          if (typeof picked === "string" && picked) {
-            draft.backup_folder = picked;
-            bkFolder.value = picked;
-            syncBackupUi();
+          try {
+            const picked = await invoke<string | null>("cmd_pick_folder", {
+              title: "Select Backup Folder",
+              defaultPath: bkFolder.value.trim() || null,
+            });
+            if (picked) {
+              draft.backup_folder = picked;
+              bkFolder.value = picked;
+              syncBackupUi();
+            }
+          } catch (err) {
+            await showMessageDialog("Backup Folder", String(err));
           }
+        });
+        bkClear.addEventListener("click", () => {
+          draft.backup_folder = "";
+          bkFolder.value = "";
+          syncBackupUi();
         });
 
         const archFolder = contentEl.querySelector(".fl-arch-folder") as HTMLInputElement;
         const archBrowse = contentEl.querySelector(".fl-arch-browse") as HTMLButtonElement;
+        const archClear = contentEl.querySelector(".fl-arch-clear") as HTMLButtonElement;
         const archMove = contentEl.querySelector(".fl-arch-move") as HTMLInputElement;
         const archConfirm = contentEl.querySelector(".fl-arch-confirm") as HTMLInputElement;
         archFolder.value = draft.archive_folder || "";
         archMove.checked = draft.archive_move_file !== false;
         archConfirm.checked = draft.archive_confirm_move !== false;
-        archFolder.addEventListener("input", () => {
-          draft.archive_folder = archFolder.value;
-        });
         archMove.addEventListener("change", () => {
           draft.archive_move_file = archMove.checked;
         });
@@ -725,16 +736,22 @@ export function showSettingsDialog(
           draft.archive_confirm_move = archConfirm.checked;
         });
         archBrowse.addEventListener("click", async () => {
-          const picked = await openDialog({
-            directory: true,
-            multiple: false,
-            defaultPath: archFolder.value.trim() || undefined,
-            title: "Select Archive Folder",
-          });
-          if (typeof picked === "string" && picked) {
-            draft.archive_folder = picked;
-            archFolder.value = picked;
+          try {
+            const picked = await invoke<string | null>("cmd_pick_folder", {
+              title: "Select Archive Folder",
+              defaultPath: archFolder.value.trim() || null,
+            });
+            if (picked) {
+              draft.archive_folder = picked;
+              archFolder.value = picked;
+            }
+          } catch (err) {
+            await showMessageDialog("Archive Folder", String(err));
           }
+        });
+        archClear.addEventListener("click", () => {
+          draft.archive_folder = "";
+          archFolder.value = "";
         });
 
         const recEl = contentEl.querySelector(".fl-recent") as HTMLInputElement;

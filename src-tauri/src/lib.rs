@@ -3,13 +3,15 @@ pub mod file_ops;
 pub mod search;
 pub mod settings;
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
+use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_opener::OpenerExt;
 use zeroize::Zeroizing;
 
 use crate::crypto::{FileMetadata, MasterVerifier, CIPHER_NAME, KDF_NAME};
@@ -20,6 +22,29 @@ use crate::file_ops::{
 use crate::search::FolderSearchResult;
 use crate::settings::AppSettings;
 
+fn norm_path_key(path: &str) -> String {
+    Path::new(path.trim())
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join("\\")
+}
+
+fn with_sifr_ext(path_str: &str) -> String {
+    let trimmed = path_str.trim();
+    if trimmed.to_ascii_lowercase().ends_with(".sifr") {
+        return trimmed.to_string();
+    }
+    let sep = trimmed.rfind(['\\', '/']).map(|i| i as isize).unwrap_or(-1);
+    if let Some(dot) = trimmed.rfind('.') {
+        if (dot as isize) > sep {
+            return format!("{}.sifr", &trimmed[..dot]);
+        }
+    }
+    format!("{trimmed}.sifr")
+}
+
 pub struct AppState {
     /// Unlocked Master Password held strictly in Rust memory and wiped on lock.
     pub master_password: Mutex<Option<Zeroizing<String>>>,
@@ -27,10 +52,16 @@ pub struct AppState {
     pub tab_passwords: Mutex<HashMap<String, Zeroizing<String>>>,
     /// Verified local file paths currently associated with open editor tabs (keyed by tab_id).
     pub open_tab_paths: Mutex<HashMap<String, String>>,
+    /// Backend-approved local file paths (from native dialogs, CLI args, OS drag-drop, search hits, unarchive).
+    pub approved_files: Mutex<HashSet<String>>,
+    /// Backend-approved local directories (from native folder picker).
+    pub approved_dirs: Mutex<HashSet<String>>,
     /// Backend-enforced lock state.
     pub locked: Mutex<bool>,
     /// Serializes Master Password verification calls so parallel IPC cannot bypass backoff or OOM.
     pub unlock_gate: tauri::async_runtime::Mutex<()>,
+    /// Bounds concurrent Argon2id KDF derivations across file/archive/search commands to prevent OOM DoS.
+    pub kdf_gate: tauri::async_runtime::Mutex<()>,
     /// Consecutive failed unlock attempts for progressive throttling.
     pub failed_unlocks: Mutex<u32>,
     /// Earliest timestamp when the next Master Password verification may start.
@@ -41,21 +72,104 @@ pub struct AppState {
 
 impl Default for AppState {
     fn default() -> Self {
-        let cli_files = std::env::args()
+        let cli_files: Vec<String> = std::env::args()
             .skip(1)
             .filter(|a| file_ops::is_safe_restore_path(a) && Path::new(a).is_file())
             .collect();
+        let approved_files: HashSet<String> =
+            cli_files.iter().map(|p| norm_path_key(p)).collect();
         Self {
             master_password: Mutex::new(None),
             tab_passwords: Mutex::new(HashMap::new()),
             open_tab_paths: Mutex::new(HashMap::new()),
+            approved_files: Mutex::new(approved_files),
+            approved_dirs: Mutex::new(HashSet::new()),
             locked: Mutex::new(false),
             unlock_gate: tauri::async_runtime::Mutex::new(()),
+            kdf_gate: tauri::async_runtime::Mutex::new(()),
             failed_unlocks: Mutex::new(0),
             next_unlock_at: Mutex::new(None),
             cli_files: Mutex::new(cli_files),
         }
     }
+}
+
+fn approve_file_path(state: &AppState, path: &str) {
+    if file_ops::is_safe_restore_path(path) {
+        if let Ok(mut set) = state.approved_files.lock() {
+            set.insert(norm_path_key(path));
+        }
+    }
+}
+
+fn approve_dir_path(state: &AppState, dir: &str) {
+    if file_ops::is_safe_local_dir(dir) {
+        if let Ok(mut set) = state.approved_dirs.lock() {
+            set.insert(norm_path_key(dir));
+        }
+    }
+}
+
+fn is_file_approved(state: &AppState, path: &str) -> bool {
+    if !file_ops::is_safe_restore_path(path) {
+        return false;
+    }
+    let key = norm_path_key(path);
+    if state
+        .approved_files
+        .lock()
+        .map(|s| s.contains(&key))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if state
+        .open_tab_paths
+        .lock()
+        .map(|m| m.values().any(|p| file_ops::same_local_path(p, path)))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let disk = settings::load_settings();
+    if disk
+        .recent_files
+        .iter()
+        .chain(disk.last_open_files.iter())
+        .chain(disk.last_active_file.iter())
+        .any(|p| file_ops::same_local_path(p, path))
+    {
+        return true;
+    }
+    if !disk.archive_folder.trim().is_empty()
+        && file_ops::is_direct_child_of_local_dir(path, &disk.archive_folder)
+    {
+        return true;
+    }
+    false
+}
+
+fn is_dir_approved(state: &AppState, dir: &str) -> bool {
+    if !file_ops::is_safe_local_dir(dir) {
+        return false;
+    }
+    let key = norm_path_key(dir);
+    if state
+        .approved_dirs
+        .lock()
+        .map(|s| s.contains(&key))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let disk = settings::load_settings();
+    [
+        disk.archive_folder.as_str(),
+        disk.working_folder.as_str(),
+        disk.backup_folder.as_str(),
+    ]
+    .iter()
+    .any(|cfg| !cfg.trim().is_empty() && file_ops::same_local_path(cfg, dir))
 }
 
 fn ensure_unlocked(state: &State<'_, AppState>) -> Result<(), String> {
@@ -197,25 +311,58 @@ fn cmd_save_settings(
     // Rust backend is the sole authority for master_password_verifier;
     // only cmd_set_master_password may create or rotate it.
     let on_disk = settings::load_settings();
+
+    // Require configured folders to be unchanged from on-disk settings or explicitly
+    // chosen via the native Rust folder picker (prevents XSS from redirecting backups/search).
+    for (label, next_dir, prev_dir) in [
+        ("Backup folder", &new_settings.backup_folder, &on_disk.backup_folder),
+        ("Archive folder", &new_settings.archive_folder, &on_disk.archive_folder),
+        ("Working folder", &new_settings.working_folder, &on_disk.working_folder),
+    ] {
+        let trimmed = next_dir.trim();
+        if !trimmed.is_empty()
+            && !file_ops::same_local_path(trimmed, prev_dir)
+            && !is_dir_approved(&state, trimmed)
+        {
+            return Err(format!(
+                "{label} must be selected using the Browse... button."
+            ));
+        }
+    }
+
     new_settings.master_password_verifier = on_disk.master_password_verifier.clone();
     new_settings.master_password_verifier_dpapi = None;
     new_settings.sanitize_colors();
+    let is_persisted_or_approved = |p: &str| -> bool {
+        if !file_ops::is_safe_restore_path(p) {
+            return false;
+        }
+        on_disk
+            .recent_files
+            .iter()
+            .chain(on_disk.last_open_files.iter())
+            .chain(on_disk.last_active_file.iter())
+            .chain(on_disk.read_only_files.iter())
+            .chain(on_disk.pinned_files.iter())
+            .any(|existing| file_ops::same_local_path(existing, p))
+            || is_file_approved(&state, p)
+    };
     new_settings
         .recent_files
-        .retain(|p| file_ops::is_safe_restore_path(p));
+        .retain(|p| is_persisted_or_approved(p));
     new_settings
         .last_open_files
-        .retain(|p| file_ops::is_safe_restore_path(p));
+        .retain(|p| is_persisted_or_approved(p));
     new_settings
         .read_only_files
-        .retain(|p| file_ops::is_safe_restore_path(p));
+        .retain(|p| is_persisted_or_approved(p));
     new_settings
         .pinned_files
-        .retain(|p| file_ops::is_safe_restore_path(p));
+        .retain(|p| is_persisted_or_approved(p));
     if new_settings
         .last_active_file
         .as_deref()
-        .is_some_and(|p| !file_ops::is_safe_restore_path(p))
+        .is_some_and(|p| !is_persisted_or_approved(p))
     {
         new_settings.last_active_file = None;
     }
@@ -248,6 +395,9 @@ fn cmd_export_settings(
 ) -> Result<(), String> {
     ensure_unlocked(&state)?;
     validate_settings_transfer_path(&path)?;
+    if !is_file_approved(&state, &path) {
+        return Err("Export destination must be chosen via the Save dialog.".to_string());
+    }
     // Never export Master Password verifier, DPAPI blob, or machine-local file history
     export_settings.master_password_verifier = None;
     export_settings.master_password_verifier_dpapi = None;
@@ -270,6 +420,9 @@ fn cmd_export_settings(
 fn cmd_import_settings(path: String, state: State<'_, AppState>) -> Result<AppSettings, String> {
     ensure_unlocked(&state)?;
     validate_settings_transfer_path(&path)?;
+    if !is_file_approved(&state, &path) {
+        return Err("Import source must be chosen via the Open dialog.".to_string());
+    }
     const MAX_SETTINGS_IMPORT_BYTES: u64 = 1024 * 1024; // 1 MiB
     let raw_bytes = file_ops::read_file_capped(Path::new(&path), MAX_SETTINGS_IMPORT_BYTES)
         .map_err(|e| format!("Failed to read settings file: {e}"))?;
@@ -307,16 +460,22 @@ fn cmd_import_settings(path: String, state: State<'_, AppState>) -> Result<AppSe
     {
         imported.backup_folder.clear();
         imported.backup_on_save = false;
+    } else if !imported.backup_folder.trim().is_empty() {
+        approve_dir_path(&state, &imported.backup_folder);
     }
     if !imported.archive_folder.trim().is_empty()
         && !file_ops::is_safe_local_dir(&imported.archive_folder)
     {
         imported.archive_folder.clear();
+    } else if !imported.archive_folder.trim().is_empty() {
+        approve_dir_path(&state, &imported.archive_folder);
     }
     if !imported.working_folder.trim().is_empty()
         && !file_ops::is_safe_local_dir(&imported.working_folder)
     {
         imported.working_folder.clear();
+    } else if !imported.working_folder.trim().is_empty() {
+        approve_dir_path(&state, &imported.working_folder);
     }
     Ok(imported)
 }
@@ -529,14 +688,18 @@ fn start_windows_session_watcher(handle: tauri::AppHandle) {
             wparam: WPARAM,
             lparam: LPARAM,
         ) -> LRESULT {
-            if msg == WM_WTSSESSION_CHANGE {
-                let reason = wparam as u32;
-                if reason == WTS_SESSION_LOCK || reason == WTS_SESSION_LOGOFF {
-                    if let Some(app_handle) = SESSION_APP_HANDLE.get() {
-                        handle_windows_session_lock(app_handle);
+            let _ = std::panic::catch_unwind(|| {
+                if msg == WM_WTSSESSION_CHANGE {
+                    let reason = wparam as u32;
+                    if reason == WTS_SESSION_LOCK || reason == WTS_SESSION_LOGOFF {
+                        if let Some(app_handle) = SESSION_APP_HANDLE.get().cloned() {
+                            tauri::async_runtime::spawn_blocking(move || {
+                                handle_windows_session_lock(&app_handle);
+                            });
+                        }
                     }
                 }
-            }
+            });
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
 
@@ -595,10 +758,13 @@ fn cmd_check_file_mtime(
     state: State<'_, AppState>,
 ) -> Result<Option<u64>, String> {
     ensure_unlocked(&state)?;
-    if !file_ops::is_safe_restore_path(&path) {
-        return Err("Refusing to inspect unsafe or remote (UNC) path.".to_string());
+    if !is_file_approved(&state, &path) {
+        return Err("Refusing to inspect unapproved, unsafe, or remote (UNC) path.".to_string());
     }
     let p = Path::new(path.trim());
+    if file_ops::reject_ancestor_symlinks(p).is_err() {
+        return Ok(None);
+    }
     let Ok(sym) = std::fs::symlink_metadata(p) else {
         return Ok(None);
     };
@@ -630,6 +796,136 @@ fn cmd_has_tab_password(tab_id: String, state: State<'_, AppState>) -> Result<bo
         .unwrap_or(false))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct DialogFilterSpec {
+    pub name: String,
+    pub extensions: Vec<String>,
+}
+
+#[tauri::command]
+async fn cmd_pick_open_files(
+    app: tauri::AppHandle,
+    title: String,
+    multiple: bool,
+    filters: Vec<DialogFilterSpec>,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, String> {
+    ensure_unlocked(&state)?;
+    let picked: Vec<PathBuf> = tauri::async_runtime::spawn_blocking(move || {
+        let mut builder = app.dialog().file().set_title(&title);
+        for f in &filters {
+            let exts: Vec<&str> = f.extensions.iter().map(|s| s.as_str()).collect();
+            builder = builder.add_filter(&f.name, &exts);
+        }
+        if multiple {
+            builder
+                .blocking_pick_files()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|fp| fp.into_path().ok())
+                .collect()
+        } else {
+            builder
+                .blocking_pick_file()
+                .and_then(|fp| fp.into_path().ok())
+                .into_iter()
+                .collect()
+        }
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?;
+
+    let mut out = Vec::new();
+    for p in picked {
+        let s = p.to_string_lossy().into_owned();
+        if file_ops::is_safe_restore_path(&s) {
+            approve_file_path(&state, &s);
+            out.push(s);
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+async fn cmd_pick_save_file(
+    app: tauri::AppHandle,
+    title: String,
+    default_path: Option<String>,
+    filters: Vec<DialogFilterSpec>,
+    enforce_sifr: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    ensure_unlocked(&state)?;
+    let force_sifr = enforce_sifr.unwrap_or(false);
+    let chosen: Option<PathBuf> = tauri::async_runtime::spawn_blocking(move || {
+        let mut builder = app.dialog().file().set_title(&title);
+        if let Some(def) = default_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let p = Path::new(def);
+            if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                if file_ops::is_safe_local_dir(&parent.to_string_lossy()) && parent.is_dir() {
+                    builder = builder.set_directory(parent);
+                }
+            }
+            if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                builder = builder.set_file_name(fname);
+            }
+        }
+        for f in &filters {
+            let exts: Vec<&str> = f.extensions.iter().map(|s| s.as_str()).collect();
+            builder = builder.add_filter(&f.name, &exts);
+        }
+        builder.blocking_save_file().and_then(|fp| fp.into_path().ok())
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?;
+
+    let Some(p) = chosen else {
+        return Ok(None);
+    };
+    let raw = p.to_string_lossy().into_owned();
+    let final_path = if force_sifr {
+        with_sifr_ext(&raw)
+    } else {
+        raw
+    };
+    file_ops::validate_user_save_target(&final_path)?;
+    approve_file_path(&state, &final_path);
+    Ok(Some(final_path))
+}
+
+#[tauri::command]
+async fn cmd_pick_folder(
+    app: tauri::AppHandle,
+    title: String,
+    default_path: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    ensure_unlocked(&state)?;
+    let chosen: Option<PathBuf> = tauri::async_runtime::spawn_blocking(move || {
+        let mut builder = app.dialog().file().set_title(&title);
+        if let Some(def) = default_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if file_ops::is_safe_local_dir(def) && Path::new(def).is_dir() {
+                builder = builder.set_directory(Path::new(def));
+            }
+        }
+        builder
+            .blocking_pick_folder()
+            .and_then(|fp| fp.into_path().ok())
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?;
+
+    let Some(p) = chosen else {
+        return Ok(None);
+    };
+    let s = p.to_string_lossy().into_owned();
+    if !file_ops::is_safe_local_dir(&s) {
+        return Err("Selected folder must be a valid local disk directory (UNC/remote paths are blocked).".to_string());
+    }
+    approve_dir_path(&state, &s);
+    Ok(Some(s))
+}
+
 #[tauri::command]
 async fn cmd_open_file(
     tab_id: String,
@@ -639,6 +935,13 @@ async fn cmd_open_file(
     state: State<'_, AppState>,
 ) -> Result<OpenFileResponse, String> {
     ensure_unlocked(&state)?;
+    if !is_file_approved(&state, &path) {
+        return Ok(OpenFileResponse::Error {
+            path,
+            message: "Refusing to open an unapproved file path. Use File → Open or drag-and-drop.".to_string(),
+        });
+    }
+    let _kdf_guard = state.kdf_gate.lock().await;
     let master_clone: Option<Zeroizing<String>> = state
         .master_password
         .lock()
@@ -678,6 +981,7 @@ async fn cmd_open_file(
         ..
     } = &resp
     {
+        approve_file_path(&state, opened_path);
         if let Ok(mut open_map) = state.open_tab_paths.lock() {
             open_map.insert(tab_id.clone(), opened_path.clone());
         }
@@ -708,12 +1012,15 @@ async fn cmd_save_file(
     password: Option<String>,
     use_master: bool,
     use_session_password: bool,
-    backup: Option<BackupOptions>,
     metadata: Option<FileMetadata>,
     kdf_preset: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<SaveFileResponse, String> {
     ensure_unlocked(&state)?;
+    if !is_file_approved(&state, &path) {
+        return Err("Refusing to save to an unapproved file path. Use Save / Save As...".to_string());
+    }
+    let _kdf_guard = state.kdf_gate.lock().await;
     let content = Zeroizing::new(content);
     let resolved_pw: Option<Zeroizing<String>> = if !encrypted {
         None
@@ -740,6 +1047,18 @@ async fn cmd_save_file(
         return Err("Missing encryption password.".to_string());
     }
 
+    // Resolve backup configuration strictly from on-disk settings (never trust frontend backup paths)
+    let disk_cfg = settings::load_settings();
+    let backup = if disk_cfg.backup_on_save {
+        Some(BackupOptions {
+            enabled: true,
+            folder: disk_cfg.backup_folder,
+            suffix: disk_cfg.backup_filename_suffix,
+        })
+    } else {
+        None
+    };
+
     let pw_for_store = resolved_pw.clone();
     let saved_path = path.clone();
     let resp = tauri::async_runtime::spawn_blocking(move || {
@@ -756,6 +1075,7 @@ async fn cmd_save_file(
     .await
     .map_err(|e| format!("Task join error: {e}"))??;
 
+    approve_file_path(&state, &saved_path);
     if let Ok(mut open_map) = state.open_tab_paths.lock() {
         open_map.insert(tab_id.clone(), saved_path);
     }
@@ -832,6 +1152,7 @@ async fn cmd_archive_file(
         return Err("Missing encryption password.".to_string());
     }
 
+    let _kdf_guard = state.kdf_gate.lock().await;
     let res = tauri::async_runtime::spawn_blocking(move || {
         file_ops::archive_file_blocking(
             &source_path,
@@ -863,6 +1184,13 @@ async fn cmd_list_archived_files(
     state: State<'_, AppState>,
 ) -> Result<Vec<ArchivedFileEntry>, String> {
     ensure_unlocked(&state)?;
+    let configured_archive = settings::load_settings().archive_folder;
+    if configured_archive.trim().is_empty()
+        || !file_ops::same_local_path(&configured_archive, &archive_folder)
+    {
+        return Err("Archive folder does not match configured Settings → Files.".to_string());
+    }
+    let _kdf_guard = state.kdf_gate.lock().await;
     let mpw = state
         .master_password
         .lock()
@@ -904,7 +1232,13 @@ async fn cmd_unarchive_file(
                 .to_string(),
         );
     }
+    if let Some(ref ovr) = target_override {
+        if !ovr.trim().is_empty() && !is_file_approved(&state, ovr) {
+            return Err("Restore target path must be chosen via the Save dialog.".to_string());
+        }
+    }
 
+    let _kdf_guard = state.kdf_gate.lock().await;
     let mpw = state
         .master_password
         .lock()
@@ -914,7 +1248,7 @@ async fn cmd_unarchive_file(
     let confirmed = confirm_destination.unwrap_or(false);
     let require_archived_meta = !in_archive_dir;
 
-    tauri::async_runtime::spawn_blocking(move || {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         file_ops::unarchive_file_blocking(
             &archive_path,
             explicit_pw.as_deref().map(|s| s.as_str()),
@@ -926,7 +1260,13 @@ async fn cmd_unarchive_file(
         )
     })
     .await
-    .map_err(|e| format!("Task join error: {e}"))?
+    .map_err(|e| format!("Task join error: {e}"))??;
+
+    if let UnarchiveFileResponse::Unarchived { ref restored_path } = res {
+        approve_file_path(&state, restored_path);
+    }
+
+    Ok(res)
 }
 
 #[tauri::command]
@@ -939,6 +1279,13 @@ async fn cmd_search_folder(
     state: State<'_, AppState>,
 ) -> Result<FolderSearchResult, String> {
     ensure_unlocked(&state)?;
+    if !is_dir_approved(&state, &folder) {
+        return Err(
+            "Search folder must be selected using the Browse... button or configured in Settings → Files."
+                .to_string(),
+        );
+    }
+    let _kdf_guard = state.kdf_gate.lock().await;
     let mpw = state
         .master_password
         .lock()
@@ -946,7 +1293,7 @@ async fn cmd_search_folder(
         .clone();
     let search_meta = include_metadata.unwrap_or(true);
 
-    tauri::async_runtime::spawn_blocking(move || {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         search::search_folder_blocking(
             &folder,
             &query,
@@ -957,7 +1304,131 @@ async fn cmd_search_folder(
         )
     })
     .await
-    .map_err(|e| format!("Task join error: {e}"))?
+    .map_err(|e| format!("Task join error: {e}"))??;
+
+    for hit in &res.hits {
+        approve_file_path(&state, &hit.path);
+    }
+
+    Ok(res)
+}
+
+#[cfg(windows)]
+fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::SetClipboardData;
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    };
+
+    unsafe {
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+        if hmem.is_null() {
+            return Err("GlobalAlloc failed for clipboard.".to_string());
+        }
+        let ptr = GlobalLock(hmem);
+        if ptr.is_null() {
+            let _ = GlobalFree(hmem);
+            return Err("GlobalLock failed for clipboard.".to_string());
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
+        let _ = GlobalUnlock(hmem);
+        // On success the OS assumes ownership of `hmem`; only free on failure.
+        if SetClipboardData(format, hmem).is_null() {
+            let _ = GlobalFree(hmem);
+            return Err("SetClipboardData failed.".to_string());
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn cmd_copy_sensitive_text(
+    text: String,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    ensure_unlocked(&state)?;
+    let secret = Zeroizing::new(text);
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::System::DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW,
+        };
+        const CF_UNICODETEXT: u32 = 13;
+
+        let hwnd = window
+            .hwnd()
+            .map(|h| h.0 as HWND)
+            .unwrap_or(std::ptr::null_mut());
+
+        let mut wide: Zeroizing<Vec<u16>> = Zeroizing::new(secret.encode_utf16().collect());
+        wide.push(0);
+        let text_bytes = unsafe {
+            std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2)
+        };
+
+        let mut opened = false;
+        for _ in 0..5 {
+            if unsafe { OpenClipboard(hwnd) } != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        if !opened {
+            return Err("Could not open Windows clipboard.".to_string());
+        }
+
+        let res = (|| -> Result<(), String> {
+            if unsafe { EmptyClipboard() } == 0 {
+                return Err("Could not empty Windows clipboard.".to_string());
+            }
+            set_clipboard_bytes(CF_UNICODETEXT, text_bytes)?;
+
+            // Exclude copied passwords/notes from Windows 10/11 Clipboard History (Win+V)
+            // and Cloud Clipboard sync.
+            let zero_dword = 0u32.to_ne_bytes();
+            for fmt_name in [
+                "ExcludeClipboardContentFromMonitorProcessing\0",
+                "CanIncludeInClipboardHistory\0",
+                "CanUploadToCloudClipboard\0",
+            ] {
+                let name_w: Vec<u16> = fmt_name.encode_utf16().collect();
+                let fmt_id = unsafe { RegisterClipboardFormatW(name_w.as_ptr()) };
+                if fmt_id != 0 {
+                    let _ = set_clipboard_bytes(fmt_id, &zero_dword);
+                }
+            }
+            Ok(())
+        })();
+
+        unsafe {
+            let _ = CloseClipboard();
+        }
+        res
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (secret, window);
+        Err("Sensitive clipboard copy is only supported on Windows.".to_string())
+    }
+}
+
+#[tauri::command]
+fn cmd_open_help_link(app: tauri::AppHandle, target: String) -> Result<(), String> {
+    let url = match target.as_str() {
+        "website" => "https://sifreliedit.com/",
+        "manual" => "https://sifreliedit.com/manual/",
+        "license" => "https://www.gnu.org/licenses/gpl-3.0.html",
+        _ => return Err("Unknown help link target.".to_string()),
+    };
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|e| format!("Could not open URL: {e}"))
 }
 
 #[tauri::command]
@@ -996,6 +1467,17 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(AppState::default())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                let state = window.state::<AppState>();
+                for p in paths {
+                    let s = p.to_string_lossy();
+                    if file_ops::is_safe_restore_path(&s) {
+                        approve_file_path(&state, &s);
+                    }
+                }
+            }
+        })
         .setup(|app| {
             #[cfg(windows)]
             start_windows_session_watcher(app.handle().clone());
@@ -1016,12 +1498,17 @@ pub fn run() {
             cmd_lock_master,
             cmd_clear_tab_password,
             cmd_has_tab_password,
+            cmd_pick_open_files,
+            cmd_pick_save_file,
+            cmd_pick_folder,
             cmd_open_file,
             cmd_save_file,
             cmd_archive_file,
             cmd_list_archived_files,
             cmd_unarchive_file,
             cmd_search_folder,
+            cmd_copy_sensitive_text,
+            cmd_open_help_link,
             cmd_format_now,
             cmd_set_always_on_top,
             cmd_exit_app,

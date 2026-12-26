@@ -172,6 +172,12 @@ export class FindReplacePanel {
     this.root.classList.add("hidden");
   }
 
+  public clearAndHide(): void {
+    this.findInput.value = "";
+    this.replaceInput.value = "";
+    this.root.classList.add("hidden");
+  }
+
   private sync(): void {
     this.callbacks.onSyncState({
       query: this.findInput.value,

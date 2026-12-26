@@ -2,16 +2,22 @@ import { EDITOR_FONT_PRESETS, type AppSettings } from "./types";
 
 const ALLOWED_PRINT_FONTS = new Set(EDITOR_FONT_PRESETS.map(([fam]) => fam));
 
-function escapeHtml(s: string): string {
+function escapeCssString(s: string): string {
   return s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/</g, "\\3c ")
+    .replace(/>/g, "\\3e ")
+    .replace(/[\r\n\f\u2028\u2029]/g, " ");
 }
 
-function escapeCssString(s: string): string {
-  return s.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\r?\n/g, " ");
+function safeMargin(val: unknown): number {
+  const n = Number(val ?? 1.25);
+  return Number.isFinite(n) ? Math.max(0, Math.min(10, n)) : 1.25;
+}
+
+function safeFontSize(val: number): number {
+  return Number.isFinite(val) ? Math.max(6, Math.min(72, val)) : 11;
 }
 
 function formatPrintTimestamp(d: Date): string {
@@ -38,10 +44,10 @@ export function printDocument(opts: PrintDocumentOptions): void {
   const ignoreTextColor = s.print_ignore_text_color !== false;
   const startPage = Math.max(1, Number(s.print_start_page) || 1);
 
-  const ml = Math.max(0, Number(s.print_margin_left_cm ?? 1.25));
-  const mr = Math.max(0, Number(s.print_margin_right_cm ?? 1.25));
-  const mt = Math.max(0, Number(s.print_margin_top_cm ?? 1.25));
-  const mb = Math.max(0, Number(s.print_margin_bottom_cm ?? 1.25));
+  const ml = safeMargin(s.print_margin_left_cm);
+  const mr = safeMargin(s.print_margin_right_cm);
+  const mt = safeMargin(s.print_margin_top_cm);
+  const mb = safeMargin(s.print_margin_bottom_cm);
 
   // Reserve room for @page header/footer margin boxes when enabled
   const topMargin = showHeader ? Math.max(mt, 1.4) : mt;
@@ -54,6 +60,7 @@ export function printDocument(opts: PrintDocumentOptions): void {
   const safeFontFamily = ALLOWED_PRINT_FONTS.has(opts.fontFamily)
     ? opts.fontFamily
     : "Consolas";
+  const fontSizePt = safeFontSize(opts.fontSizePt);
   const headerLeft = escapeCssString(opts.title);
   const headerRight = escapeCssString(formatPrintTimestamp(new Date()));
 
@@ -110,23 +117,7 @@ export function printDocument(opts: PrintDocumentOptions): void {
     : "";
 
   const lines = opts.text.split(/\r?\n/);
-  const bodyHtml = hideLineNumbers
-    ? `<pre class="plain-code">${escapeHtml(opts.text)}</pre>`
-    : `<table class="code-table"><tbody>${lines
-        .map(
-          (ln, i) =>
-            `<tr><td class="ln">${i + 1}</td><td class="code">${
-              ln.length > 0 ? escapeHtml(ln) : "&nbsp;"
-            }</td></tr>`
-        )
-        .join("")}</tbody></table>`;
-
-  const html = `<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="UTF-8" />
-  <title>${escapeHtml(opts.title)}</title>
-  <style>
+  const cssText = `
     @page {
       margin: ${topMargin}cm ${mr}cm ${bottomMargin}cm ${ml}cm;
       ${headerCss}
@@ -138,7 +129,7 @@ export function printDocument(opts: PrintDocumentOptions): void {
       background: #ffffff;
       color: ${textColor};
       font-family: "${escapeCssString(safeFontFamily)}", monospace;
-      font-size: ${opts.fontSizePt}pt;
+      font-size: ${fontSizePt}pt;
       line-height: 1.4;
       ${startPage > 1 ? `counter-reset: page ${startPage - 1};` : ""}
     }
@@ -175,10 +166,7 @@ export function printDocument(opts: PrintDocumentOptions): void {
       vertical-align: top;
       tab-size: 4;
     }
-  </style>
-</head>
-<body>${bodyHtml}</body>
-</html>`;
+  `;
 
   // Remove any previous print iframe
   document.getElementById("sifreliPrintFrame")?.remove();
@@ -201,9 +189,36 @@ export function printDocument(opts: PrintDocumentOptions): void {
     return;
   }
 
-  doc.open();
-  doc.write(html);
-  doc.close();
+  // Construct the print document via DOM APIs (never document.write) so HTML/style
+  // breakout is structurally impossible.
+  doc.title = opts.title;
+  const styleEl = doc.createElement("style");
+  styleEl.textContent = cssText;
+  doc.head.replaceChildren(styleEl);
+
+  if (hideLineNumbers) {
+    const pre = doc.createElement("pre");
+    pre.className = "plain-code";
+    pre.textContent = opts.text;
+    doc.body.replaceChildren(pre);
+  } else {
+    const table = doc.createElement("table");
+    table.className = "code-table";
+    const tbody = doc.createElement("tbody");
+    for (let i = 0; i < lines.length; i++) {
+      const tr = doc.createElement("tr");
+      const tdLn = doc.createElement("td");
+      tdLn.className = "ln";
+      tdLn.textContent = String(i + 1);
+      const tdCode = doc.createElement("td");
+      tdCode.className = "code";
+      tdCode.textContent = lines[i].length > 0 ? lines[i] : "\u00a0";
+      tr.append(tdLn, tdCode);
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    doc.body.replaceChildren(table);
+  }
 
   const cleanup = () => {
     setTimeout(() => iframe.remove(), 250);
