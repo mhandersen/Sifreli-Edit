@@ -385,28 +385,54 @@ fn encode_settings_json(settings: &AppSettings) -> Result<String, String> {
         .map_err(|e| format!("Could not serialize settings: {e}"))
 }
 
-pub fn load_settings() -> AppSettings {
-    const MAX_SETTINGS_BYTES: u64 = 1024 * 1024; // 1 MiB
+pub const MAX_SETTINGS_BYTES: u64 = 1024 * 1024; // 1 MiB read cap
+const MAX_SETTINGS_WRITE_BYTES: usize = 512 * 1024; // 512 KiB write cap
+
+/// Strictly loads `settings.json` from disk without failing open to `Default` if the
+/// file exists but is unreadable, oversized, symlinked, or malformed JSON.
+pub fn load_settings_strict() -> Result<AppSettings, String> {
     let path = settings_path();
-    let Ok(raw_bytes) = crate::file_ops::read_file_capped(&path, MAX_SETTINGS_BYTES) else {
-        return AppSettings::default();
-    };
-    let Ok(raw) = std::str::from_utf8(&raw_bytes) else {
-        return AppSettings::default();
-    };
+    crate::file_ops::reject_ancestor_symlinks(&path)?;
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err("Refusing to load settings.json through a symbolic link.".to_string());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(AppSettings::default());
+        }
+        Err(e) => return Err(format!("Could not inspect settings.json: {e}")),
+    }
+    let raw_bytes = crate::file_ops::read_file_capped(&path, MAX_SETTINGS_BYTES)?;
+    let raw = std::str::from_utf8(&raw_bytes)
+        .map_err(|e| format!("settings.json is not valid UTF-8: {e}"))?;
+    let val: Value =
+        serde_json::from_str(raw).map_err(|e| format!("settings.json is malformed JSON: {e}"))?;
+    if !val.is_object() {
+        return Err("settings.json root must be a JSON object.".to_string());
+    }
     let (settings, needs_migration) = decode_settings_json(raw);
     if needs_migration {
         let _ = save_settings(&settings);
     }
-    settings
+    Ok(settings)
+}
+
+pub fn load_settings() -> AppSettings {
+    load_settings_strict().unwrap_or_default()
 }
 
 pub fn save_settings(settings: &AppSettings) -> Result<(), String> {
     let path = settings_path();
     if let Some(parent) = path.parent() {
+        crate::file_ops::reject_ancestor_symlinks(parent)?;
         fs::create_dir_all(parent).map_err(|e| format!("Could not create config dir: {e}"))?;
     }
     let json = encode_settings_json(settings)?;
+    if json.len() > MAX_SETTINGS_WRITE_BYTES {
+        return Err("Settings payload exceeds maximum allowed size (512 KiB).".to_string());
+    }
     crate::file_ops::atomic_write_settings(&path, json.as_bytes())
         .map_err(|e| format!("Could not write settings: {e}"))
 }

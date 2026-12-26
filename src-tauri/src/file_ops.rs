@@ -836,6 +836,7 @@ pub fn archive_file_blocking(
     validate_user_save_target(&dest_path.to_string_lossy())?;
 
     // Prevent archiving onto the exact same file path
+    reject_ancestor_symlinks(source_path)?;
     if let Ok(canon_src) = fs::canonicalize(source_path) {
         if canon_src == canon_dir.join(file_name) {
             return Err("This file is already located in the archive folder.".to_string());
@@ -901,6 +902,7 @@ pub fn list_archived_files_blocking(
         return Err("Archive folder must be a valid local directory (UNC/remote paths are blocked).".to_string());
     }
     let dir = Path::new(folder_trimmed);
+    reject_ancestor_symlinks(dir)?;
     if !dir.is_dir() {
         return Ok(Vec::new());
     }
@@ -1158,13 +1160,18 @@ pub fn unarchive_file_blocking(
     atomic_write(target_path, &bytes)
         .map_err(|e| format!("Could not write restored file '{}': {e}", target_path.display()))?;
 
-    fs::remove_file(archive_path).map_err(|e| {
-        format!(
-            "File was restored to '{}', but could not remove archived copy '{}': {e}",
-            target_path.display(),
-            archive_path.display()
-        )
-    })?;
+    reject_ancestor_symlinks(archive_path)?;
+    if let Ok(sym) = fs::symlink_metadata(archive_path) {
+        if !sym.file_type().is_symlink() && sym.is_file() {
+            fs::remove_file(archive_path).map_err(|e| {
+                format!(
+                    "File was restored to '{}', but could not remove archived copy '{}': {e}",
+                    target_path.display(),
+                    archive_path.display()
+                )
+            })?;
+        }
+    }
 
     Ok(UnarchiveFileResponse::Unarchived {
         restored_path: target_str,

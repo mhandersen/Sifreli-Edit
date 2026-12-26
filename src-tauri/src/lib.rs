@@ -74,7 +74,16 @@ impl Default for AppState {
     fn default() -> Self {
         let cli_files: Vec<String> = std::env::args()
             .skip(1)
-            .filter(|a| file_ops::is_safe_restore_path(a) && Path::new(a).is_file())
+            .filter(|a| {
+                if !file_ops::is_safe_restore_path(a) {
+                    return false;
+                }
+                let p = Path::new(a.trim());
+                file_ops::reject_ancestor_symlinks(p).is_ok()
+                    && std::fs::symlink_metadata(p)
+                        .map(|m| !m.file_type().is_symlink() && m.is_file())
+                        .unwrap_or(false)
+            })
             .collect();
         let approved_files: HashSet<String> =
             cli_files.iter().map(|p| norm_path_key(p)).collect();
@@ -308,9 +317,9 @@ fn cmd_save_settings(
         return Err("Working folder must be a valid local disk directory (UNC/remote paths are blocked).".to_string());
     }
 
-    // Rust backend is the sole authority for master_password_verifier;
-    // only cmd_set_master_password may create or rotate it.
-    let on_disk = settings::load_settings();
+    // Rust backend is the sole authority for master_password_verifier and unknown `extra` keys;
+    // fail closed if an existing settings.json is unreadable or malformed.
+    let on_disk = settings::load_settings_strict()?;
 
     // Require configured folders to be unchanged from on-disk settings or explicitly
     // chosen via the native Rust folder picker (prevents XSS from redirecting backups/search).
@@ -332,6 +341,7 @@ fn cmd_save_settings(
 
     new_settings.master_password_verifier = on_disk.master_password_verifier.clone();
     new_settings.master_password_verifier_dpapi = None;
+    new_settings.extra = on_disk.extra.clone();
     new_settings.sanitize_colors();
     let is_persisted_or_approved = |p: &str| -> bool {
         if !file_ops::is_safe_restore_path(p) {
@@ -367,20 +377,30 @@ fn cmd_save_settings(
         new_settings.last_active_file = None;
     }
 
-    // Prevent disabling Master Password unless it has been unlocked in this session
-    if on_disk.master_password_enabled
-        && on_disk.master_password_verifier.is_some()
-        && !new_settings.master_password_enabled
-    {
+    // Prevent weakening Master Password or security policies unless Master Password is unlocked
+    if on_disk.master_password_enabled && on_disk.master_password_verifier.is_some() {
         let is_master_unlocked = state
             .master_password
             .lock()
             .map(|g| g.is_some())
             .unwrap_or(false);
         if !is_master_unlocked {
-            return Err(
-                "Unlock or verify your Master Password before disabling it.".to_string(),
-            );
+            let weakened = !new_settings.master_password_enabled
+                || (on_disk.enforce_encryption && !new_settings.enforce_encryption)
+                || (on_disk.lock_on_windows_lock && !new_settings.lock_on_windows_lock)
+                || (on_disk.clear_clipboard_on_lock && !new_settings.clear_clipboard_on_lock)
+                || (on_disk.auto_lock_minutes > 0
+                    && (new_settings.auto_lock_minutes == 0
+                        || new_settings.auto_lock_minutes > on_disk.auto_lock_minutes))
+                || !new_settings
+                    .kdf_preset
+                    .eq_ignore_ascii_case(&on_disk.kdf_preset);
+            if weakened {
+                return Err(
+                    "Unlock or verify your Master Password before changing security policies."
+                        .to_string(),
+                );
+            }
         }
     }
 
@@ -412,10 +432,14 @@ fn cmd_export_settings(
     export_settings.last_active_file = None;
     export_settings.read_only_files.clear();
     export_settings.pinned_files.clear();
+    export_settings.extra.clear();
     export_settings.sanitize_colors();
 
     let json = serde_json::to_string_pretty(&export_settings)
         .map_err(|e| format!("Failed to serialize settings: {e}"))?;
+    if json.len() > 512 * 1024 {
+        return Err("Exported settings exceed maximum allowed size (512 KiB).".to_string());
+    }
     file_ops::atomic_write(Path::new(&path), json.as_bytes())
         .map_err(|e| format!("Failed to write settings file: {e}"))
 }
@@ -524,7 +548,7 @@ async fn cmd_set_master_password(
     enforce_unlock_cooldown(&state).await?;
 
     // If a Master Password is already configured, verify the current password first
-    let mut existing_settings = settings::load_settings();
+    let mut existing_settings = settings::load_settings_strict()?;
     if let Some(existing_verifier) = existing_settings.master_password_verifier.clone() {
         let cur_pw = current_password
             .map(Zeroizing::new)
@@ -745,8 +769,11 @@ fn start_windows_session_watcher(handle: tauri::AppHandle) {
 
 #[tauri::command]
 fn cmd_lock_master(state: State<'_, AppState>) -> Result<(), String> {
-    let clear_cb = settings::load_settings().clear_clipboard_on_lock;
-    lock_app_state(&state, clear_cb)
+    let cfg = settings::load_settings_strict()?;
+    if !cfg.master_password_enabled || cfg.master_password_verifier.is_none() {
+        return Err("Master Password is not enabled.".to_string());
+    }
+    lock_app_state(&state, cfg.clear_clipboard_on_lock)
 }
 
 #[tauri::command]
@@ -1029,6 +1056,12 @@ async fn cmd_save_file(
     if !is_file_approved(&state, &path) {
         return Err("Refusing to save to an unapproved file path. Use Save / Save As...".to_string());
     }
+    if (content.len() as u64) > file_ops::MAX_OPEN_FILE_BYTES {
+        return Err(format!(
+            "Document exceeds maximum supported size ({} MiB).",
+            file_ops::MAX_OPEN_FILE_BYTES / (1024 * 1024)
+        ));
+    }
 
     // Enforce encryption policy, KDF strength, and backup settings strictly from on-disk settings
     let disk_cfg = settings::load_settings();
@@ -1146,6 +1179,12 @@ async fn cmd_archive_file(
         .is_some_and(|registered| file_ops::same_local_path(registered, &source_path));
     if !owns_source {
         return Err("Source file does not match the active open tab.".to_string());
+    }
+    if (content.len() as u64) > file_ops::MAX_OPEN_FILE_BYTES {
+        return Err(format!(
+            "Document exceeds maximum supported size ({} MiB).",
+            file_ops::MAX_OPEN_FILE_BYTES / (1024 * 1024)
+        ));
     }
     let disk_cfg = settings::load_settings();
     let configured_archive = disk_cfg.archive_folder;
@@ -1384,12 +1423,22 @@ async fn cmd_copy_sensitive_text(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    const MAX_CLIPBOARD_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
     ensure_unlocked(&state)?;
     let secret = Zeroizing::new(text);
+    if secret.len() > MAX_CLIPBOARD_BYTES {
+        return Err("Selection exceeds maximum clipboard copy size (10 MiB).".to_string());
+    }
 
     #[cfg(windows)]
     {
-        let hwnd_raw = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+        let hwnd_raw = window
+            .hwnd()
+            .map(|h| h.0 as isize)
+            .map_err(|e| format!("Could not resolve window handle for clipboard: {e}"))?;
+        if hwnd_raw == 0 {
+            return Err("Invalid window handle for clipboard.".to_string());
+        }
         tauri::async_runtime::spawn_blocking(move || {
             use windows_sys::Win32::Foundation::HWND;
             use windows_sys::Win32::System::DataExchange::{
@@ -1456,7 +1505,12 @@ async fn cmd_copy_sensitive_text(
 }
 
 #[tauri::command]
-fn cmd_open_help_link(app: tauri::AppHandle, target: String) -> Result<(), String> {
+fn cmd_open_help_link(
+    app: tauri::AppHandle,
+    target: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    ensure_unlocked(&state)?;
     let url = match target.as_str() {
         "website" => "https://sifreliedit.com/",
         "manual" => "https://sifreliedit.com/manual/",
@@ -1507,10 +1561,15 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
                 let state = window.state::<AppState>();
-                for p in paths {
-                    let s = p.to_string_lossy();
-                    if file_ops::is_safe_restore_path(&s) {
-                        approve_file_path(&state, &s);
+                let is_locked = state.locked.lock().map(|g| *g).unwrap_or(true);
+                if !is_locked {
+                    for p in paths {
+                        let s = p.to_string_lossy();
+                        if file_ops::is_safe_restore_path(&s)
+                            && file_ops::reject_ancestor_symlinks(p).is_ok()
+                        {
+                            approve_file_path(&state, &s);
+                        }
                     }
                 }
             }
