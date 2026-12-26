@@ -13,7 +13,42 @@
       <div id="rulerBar" class="ruler-bar hidden">
         <canvas id="rulerCanvas"></canvas>
       </div>
-      <main id="editorHost" class="editor-host"></main>
+      <div id="editorSplit" class="editor-split">
+        <div id="leftPane" class="editor-pane active-pane">
+          <main id="editorHost" class="editor-host"></main>
+        </div>
+        <div
+          id="splitResizer"
+          class="split-resizer hidden"
+          title="Drag to resize panes (double-click to reset 50/50)"
+        ></div>
+        <div id="rightPane" class="editor-pane right-pane hidden">
+          <div id="rightPaneHeader" class="right-pane-header">
+            <select
+              id="rightPaneSelect"
+              class="right-pane-select"
+              title="Select document for right pane"
+            ></select>
+            <button
+              type="button"
+              id="rightPaneSwap"
+              class="right-pane-btn"
+              title="Swap Left &amp; Right Panes"
+            >
+              ⇄
+            </button>
+            <button
+              type="button"
+              id="rightPaneClose"
+              class="right-pane-btn"
+              title="Close Split View (Ctrl+\)"
+            >
+              ✕
+            </button>
+          </div>
+          <div id="rightEditorHost" class="editor-host"></div>
+        </div>
+      </div>
       <footer id="statusbar" class="statusbar">
         <span id="statusDoc">New Document</span>
         <div class="status-right">

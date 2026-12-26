@@ -247,14 +247,17 @@ function capitalizeText(s: string): string {
 // SifreliEditor
 // ---------------------------------------------------------------------------
 
+// Shared CodeMirror 6 Compartment tokens so EditorStates can move freely
+// between primary and secondary split-view panes while remaining reconfigurable.
+const lineNumbersComp = new Compartment();
+const cursorIndicatorComp = new Compartment();
+const fontComp = new Compartment();
+const readOnlyComp = new Compartment();
+const wordWrapComp = new Compartment();
+const whitespaceComp = new Compartment();
+
 export class SifreliEditor {
   public readonly view: EditorView;
-  private readonly lineNumbersComp = new Compartment();
-  private readonly cursorIndicatorComp = new Compartment();
-  private readonly fontComp = new Compartment();
-  private readonly readOnlyComp = new Compartment();
-  private readonly wordWrapComp = new Compartment();
-  private readonly whitespaceComp = new Compartment();
   private readonly callbacks: EditorCallbacks;
   private showLineNumbers: boolean;
   private showCursorIndicator: boolean;
@@ -322,14 +325,14 @@ export class SifreliEditor {
         highlightActiveLineGutter(),
         markerField,
         markerGutterExtension,
-        this.cursorIndicatorComp.of(
+        cursorIndicatorComp.of(
           this.showCursorIndicator ? cursorIndicatorGutterExtension : []
         ),
-        this.lineNumbersComp.of(this.showLineNumbers ? lineNumbers() : []),
-        this.fontComp.of(this.fontExtension()),
-        this.readOnlyComp.of(EditorState.readOnly.of(readOnly)),
-        this.wordWrapComp.of(wordWrap ? EditorView.lineWrapping : []),
-        this.whitespaceComp.of(
+        lineNumbersComp.of(this.showLineNumbers ? lineNumbers() : []),
+        fontComp.of(this.fontExtension()),
+        readOnlyComp.of(EditorState.readOnly.of(readOnly)),
+        wordWrapComp.of(wordWrap ? EditorView.lineWrapping : []),
+        whitespaceComp.of(
           this.showWhitespace ? highlightWhitespace() : []
         ),
         EditorState.transactionFilter.of((tr) => {
@@ -465,18 +468,18 @@ export class SifreliEditor {
     this.view.setState(state);
     this.view.dispatch({
       effects: [
-        this.cursorIndicatorComp.reconfigure(
+        cursorIndicatorComp.reconfigure(
           this.showCursorIndicator ? cursorIndicatorGutterExtension : []
         ),
-        this.lineNumbersComp.reconfigure(
+        lineNumbersComp.reconfigure(
           this.showLineNumbers ? lineNumbers() : []
         ),
-        this.fontComp.reconfigure(this.fontExtension()),
-        this.readOnlyComp.reconfigure(EditorState.readOnly.of(readOnly)),
-        this.wordWrapComp.reconfigure(
+        fontComp.reconfigure(this.fontExtension()),
+        readOnlyComp.reconfigure(EditorState.readOnly.of(readOnly)),
+        wordWrapComp.reconfigure(
           wordWrap ? EditorView.lineWrapping : []
         ),
-        this.whitespaceComp.reconfigure(
+        whitespaceComp.reconfigure(
           this.showWhitespace ? highlightWhitespace() : []
         ),
       ],
@@ -487,7 +490,7 @@ export class SifreliEditor {
   public setShowWhitespace(show: boolean): void {
     this.showWhitespace = show;
     this.view.dispatch({
-      effects: this.whitespaceComp.reconfigure(
+      effects: whitespaceComp.reconfigure(
         show ? highlightWhitespace() : []
       ),
     });
@@ -495,7 +498,7 @@ export class SifreliEditor {
 
   public setWordWrap(enabled: boolean): void {
     this.view.dispatch({
-      effects: this.wordWrapComp.reconfigure(
+      effects: wordWrapComp.reconfigure(
         enabled ? EditorView.lineWrapping : []
       ),
     });
@@ -503,7 +506,7 @@ export class SifreliEditor {
 
   public setReadOnly(readOnly: boolean): void {
     this.view.dispatch({
-      effects: this.readOnlyComp.reconfigure(EditorState.readOnly.of(readOnly)),
+      effects: readOnlyComp.reconfigure(EditorState.readOnly.of(readOnly)),
     });
   }
 
@@ -526,14 +529,14 @@ export class SifreliEditor {
   public setLineNumbers(show: boolean): void {
     this.showLineNumbers = show;
     this.view.dispatch({
-      effects: this.lineNumbersComp.reconfigure(show ? lineNumbers() : []),
+      effects: lineNumbersComp.reconfigure(show ? lineNumbers() : []),
     });
   }
 
   public setCursorIndicator(show: boolean): void {
     this.showCursorIndicator = show;
     this.view.dispatch({
-      effects: this.cursorIndicatorComp.reconfigure(
+      effects: cursorIndicatorComp.reconfigure(
         show ? cursorIndicatorGutterExtension : []
       ),
     });
@@ -543,7 +546,7 @@ export class SifreliEditor {
     this.fontFamily = family;
     this.fontSizePt = sizePt;
     this.view.dispatch({
-      effects: this.fontComp.reconfigure(this.fontExtension()),
+      effects: fontComp.reconfigure(this.fontExtension()),
     });
     this.updateBlockCursorWidth();
   }

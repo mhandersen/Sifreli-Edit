@@ -78,6 +78,7 @@ export function buildKeyboardMapText(): string {
     [
       "Window",
       [
+        ["Split View", "Ctrl+\\"],
         ["Next Tab", "Ctrl+Tab"],
         ["Previous Tab", "Ctrl+Shift+Tab"],
       ],

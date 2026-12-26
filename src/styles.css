@@ -394,8 +394,102 @@ body,
 }
 
 /* ============================================================================
-   CodeMirror 6 Host
+   CodeMirror 6 Host & Split View
    ============================================================================ */
+
+.editor-split {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  background: var(--editor-bg);
+}
+
+.editor-pane {
+  flex: 1 1 50%;
+  min-width: 180px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-top: 2px solid transparent;
+}
+
+.editor-split:not(.split-active) .editor-pane {
+  border-top: none;
+}
+
+.editor-split.split-active .editor-pane.active-pane {
+  border-top-color: var(--accent);
+}
+
+.split-resizer {
+  width: 5px;
+  flex: none;
+  background: var(--border);
+  cursor: col-resize;
+  transition: background 0.12s ease;
+}
+
+.split-resizer:hover,
+.split-resizer.dragging {
+  background: var(--accent);
+}
+
+.split-resizer.hidden,
+.right-pane.hidden {
+  display: none;
+}
+
+.right-pane-header {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 6px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.right-pane-select {
+  flex: 1;
+  min-width: 0;
+  height: 22px;
+  padding: 0 6px;
+  background: var(--surface-alt);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-family: inherit;
+  font-size: 8.6pt;
+  outline: none;
+}
+
+.right-pane-select:focus {
+  border-color: var(--accent);
+}
+
+.right-pane-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 9.5pt;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.right-pane-btn:hover {
+  background: var(--surface-alt);
+  border-color: var(--border);
+  color: var(--text);
+}
 
 .editor-host {
   flex: 1;
