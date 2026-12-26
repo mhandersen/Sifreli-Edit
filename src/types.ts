@@ -54,6 +54,7 @@ export interface AppSettings {
   last_open_files: string[];
   last_active_file: string | null;
   read_only_files: string[];
+  pinned_files: string[];
   recent_files_limit: number;
   recent_files: string[];
   print_show_header: boolean;
@@ -149,6 +150,7 @@ export interface TabDoc {
   fontZoom: number;
   wordWrap: boolean;
   readOnly: boolean;
+  pinned: boolean;
   lineEnding: "CRLF" | "LF";
   scrollTop?: number;
   scrollLeft?: number;

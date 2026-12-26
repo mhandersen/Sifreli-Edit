@@ -209,6 +209,9 @@ fn cmd_save_settings(
     new_settings
         .read_only_files
         .retain(|p| file_ops::is_safe_restore_path(p));
+    new_settings
+        .pinned_files
+        .retain(|p| file_ops::is_safe_restore_path(p));
     if new_settings
         .last_active_file
         .as_deref()
@@ -254,6 +257,7 @@ fn cmd_export_settings(
     export_settings.last_open_files.clear();
     export_settings.last_active_file = None;
     export_settings.read_only_files.clear();
+    export_settings.pinned_files.clear();
     export_settings.sanitize_colors();
 
     let json = serde_json::to_string_pretty(&export_settings)
@@ -288,6 +292,7 @@ fn cmd_import_settings(path: String, state: State<'_, AppState>) -> Result<AppSe
     imported.last_open_files.clear();
     imported.last_active_file = None;
     imported.read_only_files.clear();
+    imported.pinned_files.clear();
     imported.sanitize_colors();
     imported.backup_filename_suffix = imported
         .backup_filename_suffix

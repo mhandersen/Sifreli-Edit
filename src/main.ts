@@ -353,6 +353,41 @@ class SifreliApp {
     );
   }
 
+  private isPathPinned(filePath: string): boolean {
+    const target = filePath.toLowerCase();
+    return (this.settings.pinned_files || []).some(
+      (p) => p.toLowerCase() === target
+    );
+  }
+
+  private normalizePinnedTabOrder(): void {
+    const pinned = this.tabs.filter((t) => t.pinned);
+    const unpinned = this.tabs.filter((t) => !t.pinned);
+    this.tabs = [...pinned, ...unpinned];
+  }
+
+  private async togglePinTab(tab: TabDoc): Promise<void> {
+    tab.pinned = !tab.pinned;
+    this.normalizePinnedTabOrder();
+    if (tab.filePath) {
+      const target = tab.filePath.toLowerCase();
+      const list = (this.settings.pinned_files || []).filter(
+        (p) => p.toLowerCase() !== target
+      );
+      if (tab.pinned) {
+        list.push(tab.filePath);
+      }
+      this.settings.pinned_files = list;
+      try {
+        await this.saveSettingsNow();
+      } catch {
+        // ignore transient save error
+      }
+    }
+    this.renderTabs();
+    await this.syncSessionFiles();
+  }
+
   private async toggleTabReadOnly(tab: TabDoc): Promise<void> {
     if (this.isArchivedTab(tab)) {
       this.toast.show(
@@ -451,6 +486,7 @@ class SifreliApp {
       fontZoom: this.settings.editor_font_zoom || 0,
       wordWrap: false,
       readOnly: false,
+      pinned: false,
       lineEnding: "CRLF",
       metadata: emptyFileMetadata(this.settings.default_author || ""),
       editorState: this.editor.createState(""),
@@ -498,15 +534,25 @@ class SifreliApp {
     for (const tab of this.tabs) {
       const isArch = this.isArchivedTab(tab);
       const isRo = !isArch && Boolean(tab.readOnly);
+      const isPin = Boolean(tab.pinned);
       const btn = document.createElement("div");
-      btn.className = `tab-btn${tab.id === this.activeTabId ? " active" : ""}${isArch ? " archived" : ""}${isRo ? " readonly" : ""}`;
+      btn.className = `tab-btn${tab.id === this.activeTabId ? " active" : ""}${isArch ? " archived" : ""}${isRo ? " readonly" : ""}${isPin ? " pinned" : ""}`;
       btn.dataset.tabId = tab.id;
       btn.setAttribute("role", "tab");
-      btn.title = isArch
-        ? `${tab.filePath ?? this.tabName(tab)} (Archived — Read-Only)`
-        : isRo
-          ? `${tab.filePath ?? this.tabName(tab)} (Read-Only)`
-          : tab.filePath ?? this.tabName(tab);
+      const titleFlags: string[] = [];
+      if (isPin) titleFlags.push("Pinned");
+      if (isArch) titleFlags.push("Archived — Read-Only");
+      else if (isRo) titleFlags.push("Read-Only");
+      const baseTitle = tab.filePath ?? this.tabName(tab);
+      btn.title =
+        titleFlags.length > 0 ? `${baseTitle} (${titleFlags.join(", ")})` : baseTitle;
+
+      if (isPin) {
+        const pinIcon = document.createElement("span");
+        pinIcon.className = "tab-pin-icon";
+        pinIcon.innerHTML = `<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>`;
+        btn.appendChild(pinIcon);
+      }
 
       const prefix = tab.isModified ? "● " : "";
       const badge = isArch
@@ -554,7 +600,7 @@ class SifreliApp {
         this.showTabContextMenu(tab, e.clientX, e.clientY);
       });
       btn.addEventListener("auxclick", (e) => {
-        if (e.button === 1) {
+        if (e.button === 1 && !tab.pinned) {
           e.preventDefault();
           void this.closeTab(tab.id);
         }
@@ -623,8 +669,15 @@ class SifreliApp {
 
       const fromIdx = this.tabs.findIndex((t) => t.id === draggedId);
       if (fromIdx < 0) return;
+      const pinnedCount = this.tabs.filter((t) => t.pinned).length;
+      const isDraggedPinned = Boolean(this.tabs[fromIdx].pinned);
       let toIdx = insertAt;
       if (toIdx > fromIdx) toIdx -= 1;
+      if (isDraggedPinned) {
+        toIdx = Math.max(0, Math.min(pinnedCount - 1, toIdx));
+      } else {
+        toIdx = Math.max(pinnedCount, Math.min(this.tabs.length - 1, toIdx));
+      }
       if (toIdx === fromIdx) return;
 
       const [moved] = this.tabs.splice(fromIdx, 1);
@@ -691,6 +744,10 @@ class SifreliApp {
     );
     addSep();
     addItem(
+      tab.pinned ? "Unpin Tab" : "Pin Tab",
+      () => void this.togglePinTab(tab)
+    );
+    addItem(
       tab.readOnly && !isArch ? "✓ Read-Only" : "Read-Only",
       () => void this.toggleTabReadOnly(tab),
       isArch
@@ -724,7 +781,7 @@ class SifreliApp {
       !tab.filePath
     );
     addSep();
-    addItem("Close", () => void this.closeTab(tab.id));
+    addItem("Close", () => void this.closeTab(tab.id), Boolean(tab.pinned));
     addItem(
       "Reopen Closed Tab",
       () => void this.reopenClosedTab(),
@@ -733,9 +790,13 @@ class SifreliApp {
     addItem(
       "Close Others",
       () => void this.closeOtherTabs(tab.id),
-      this.tabs.length <= 1
+      this.tabs.filter((t) => t.id !== tab.id && !t.pinned).length === 0
     );
-    addItem("Close All", () => void this.closeAllTabs());
+    addItem(
+      "Close All",
+      () => void this.closeAllTabs(),
+      this.tabs.filter((t) => !t.pinned).length === 0
+    );
 
     document.body.appendChild(menu);
     this.activeContextMenu = menu;
@@ -824,7 +885,7 @@ class SifreliApp {
   }
 
   private async closeOtherTabs(keepTabId: string): Promise<void> {
-    const toClose = this.tabs.filter((t) => t.id !== keepTabId);
+    const toClose = this.tabs.filter((t) => t.id !== keepTabId && !t.pinned);
     for (const t of toClose) {
       const ok = await this.closeTab(t.id);
       if (!ok) return;
@@ -936,10 +997,19 @@ class SifreliApp {
     );
   }
 
-  public async closeTab(tabId: string): Promise<boolean> {
+  public async closeTab(tabId: string, force = false): Promise<boolean> {
     const idx = this.tabs.findIndex((t) => t.id === tabId);
     if (idx < 0) return true;
     const tab = this.tabs[idx];
+
+    if (tab.pinned && !force) {
+      this.toast.show(
+        `'${this.tabName(tab)}' is pinned. Unpin it first to close.`,
+        "info",
+        2400
+      );
+      return false;
+    }
 
     if (tab.isModified) {
       this.activateTab(tab.id);
@@ -970,23 +1040,15 @@ class SifreliApp {
   }
 
   public async closeAllTabs(): Promise<boolean> {
-    while (this.tabs.length > 0) {
-      const tab = this.tabs[0];
-      if (tab.isModified) {
-        this.activateTab(tab.id);
-        const choice = await showUnsavedDialog(this.tabName(tab));
-        if (choice === "cancel") return false;
-        if (choice === "save") {
-          const saved = await this.saveTab(tab, false);
-          if (!saved) return false;
-        }
-      }
-      await invoke("cmd_clear_tab_password", { tabId: tab.id });
-      this.recordClosedTab(tab.filePath);
-      this.tabs.shift();
+    const toClose = this.tabs.filter((t) => !t.pinned);
+    for (const tab of toClose) {
+      const ok = await this.closeTab(tab.id);
+      if (!ok) return false;
     }
-    this.activeTabId = null;
-    this.newTab();
+    if (this.tabs.length === 0) {
+      this.activeTabId = null;
+      this.newTab();
+    }
     await this.syncSessionFiles();
     return true;
   }
@@ -1155,6 +1217,7 @@ class SifreliApp {
         fontZoom: this.settings.editor_font_zoom || 0,
         wordWrap: false,
         readOnly: false,
+        pinned: false,
         lineEnding: "CRLF",
         metadata: emptyFileMetadata(),
         editorState: this.editor.createState(""),
@@ -1172,6 +1235,7 @@ class SifreliApp {
     tab.readOnly =
       Boolean(tab.metadata.read_only) ||
       this.isPathInReadOnlySettings(resp.path);
+    tab.pinned = this.isPathPinned(resp.path);
     tab.lineEnding = resp.content.includes("\r\n")
       ? "CRLF"
       : resp.content.includes("\n")
@@ -1184,6 +1248,9 @@ class SifreliApp {
       tab.wordWrap
     );
 
+    if (tab.pinned) {
+      this.normalizePinnedTabOrder();
+    }
     this.activeTabId = tab.id;
     this.suppressingDirty = true;
     this.editor.setState(tab.editorState, effectiveReadOnly, tab.wordWrap);
@@ -2751,6 +2818,7 @@ class SifreliApp {
         : t.editorState.doc.length;
 
     this.tabs.sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
       switch (mode) {
         case "name":
           return this.tabName(a)
@@ -3141,7 +3209,7 @@ class SifreliApp {
           );
           await this.saveSettingsNow();
           tab.isModified = false;
-          await this.closeTab(tab.id);
+          await this.closeTab(tab.id, true);
           this.toast.show(`Moved '${basename(sourcePath)}' to archive.`, "success");
         } else {
           this.toast.show(`Copied '${basename(sourcePath)}' to archive.`, "success");
@@ -3422,6 +3490,7 @@ class SifreliApp {
       fontZoom: 0,
       wordWrap: false,
       readOnly: true,
+      pinned: false,
       lineEnding: "CRLF",
       metadata: emptyFileMetadata(),
       editorState: this.editor.createState(text, true),
