@@ -332,6 +332,23 @@ body,
   opacity: 0.88;
 }
 
+.tabbar.tabbar-dragging {
+  cursor: grabbing;
+  user-select: none;
+}
+
+.tab-btn.dragging {
+  opacity: 0.45;
+}
+
+.tab-btn.drop-before {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.tab-btn.drop-after {
+  box-shadow: inset -2px 0 0 var(--accent);
+}
+
 .tab-ro-badge {
   font-size: 7.4pt;
   font-weight: 700;
@@ -1157,6 +1174,28 @@ input[type="number"]:focus {
 
 .editor-host .cm-cursor-secondary {
   border-left-color: var(--multi-caret-fg, var(--accent));
+}
+
+.editor-host .cm-highlightSpace {
+  background-image: radial-gradient(
+    circle at center,
+    color-mix(in srgb, var(--text-muted) 58%, transparent) 1.25px,
+    transparent 1.25px
+  );
+}
+
+.editor-host .cm-highlightTab {
+  background-image: none;
+  position: relative;
+}
+
+.editor-host .cm-highlightTab::before {
+  content: "→";
+  position: absolute;
+  left: 1px;
+  top: 0;
+  color: color-mix(in srgb, var(--text-muted) 62%, transparent);
+  pointer-events: none;
 }
 
 /* Settings Dialog */

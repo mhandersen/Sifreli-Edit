@@ -83,6 +83,8 @@ class SifreliApp {
   private isRestoringSession = true;
   private checkingExternalChange = false;
   private deletedNotifiedPaths = new Set<string>();
+  private closedTabHistory: string[] = [];
+  private suppressTabClick = false;
   private suppressingDirty = false;
   private openMenuId: string | null = null;
   private activeContextMenu: HTMLDivElement | null = null;
@@ -111,6 +113,7 @@ class SifreliApp {
   private statusDocEl = document.getElementById("statusDoc")!;
   private statusMasterEl = document.getElementById("statusMaster")!;
   private statusCursorEl = document.getElementById("statusCursor")!;
+  private statusEolEl = document.getElementById("statusEol") as HTMLButtonElement;
   private statusInsModeEl = document.getElementById("statusInsMode") as HTMLButtonElement;
   private lockOverlayEl = document.getElementById("lockOverlay")!;
 
@@ -126,6 +129,7 @@ class SifreliApp {
       {
         showLineNumbers: this.settings.show_line_numbers,
         showCursorIndicator: Boolean(this.settings.show_cursor_indicator),
+        showWhitespace: Boolean(this.settings.show_whitespace),
         fontFamily,
         fontSizePt: baseSize,
       },
@@ -141,6 +145,11 @@ class SifreliApp {
         },
       }
     );
+
+    this.statusEolEl.addEventListener("click", () => {
+      this.toggleActiveLineEnding();
+      this.editor.focus();
+    });
 
     this.statusInsModeEl.addEventListener("click", () => {
       this.editor.toggleOverwriteMode();
@@ -442,6 +451,7 @@ class SifreliApp {
       fontZoom: this.settings.editor_font_zoom || 0,
       wordWrap: false,
       readOnly: false,
+      lineEnding: "CRLF",
       metadata: emptyFileMetadata(this.settings.default_author || ""),
       editorState: this.editor.createState(""),
     };
@@ -490,6 +500,7 @@ class SifreliApp {
       const isRo = !isArch && Boolean(tab.readOnly);
       const btn = document.createElement("div");
       btn.className = `tab-btn${tab.id === this.activeTabId ? " active" : ""}${isArch ? " archived" : ""}${isRo ? " readonly" : ""}`;
+      btn.dataset.tabId = tab.id;
       btn.setAttribute("role", "tab");
       btn.title = isArch
         ? `${tab.filePath ?? this.tabName(tab)} (Archived — Read-Only)`
@@ -527,7 +538,16 @@ class SifreliApp {
       });
 
       btn.appendChild(closeBtn);
-      btn.addEventListener("click", () => this.activateTab(tab.id));
+      btn.addEventListener("click", () => {
+        if (this.suppressTabClick) return;
+        this.activateTab(tab.id);
+      });
+      btn.addEventListener("mousedown", (e) => {
+        if (e.button !== 0) return;
+        if ((e.target as HTMLElement | null)?.closest(".tab-close")) return;
+        if (this.tabs.length <= 1) return;
+        this.startTabDrag(tab.id, btn, e.clientX);
+      });
       btn.addEventListener("contextmenu", (e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -541,6 +561,80 @@ class SifreliApp {
       });
       this.tabbarEl.appendChild(btn);
     }
+  }
+
+  private startTabDrag(
+    draggedId: string,
+    draggedEl: HTMLElement,
+    startX: number
+  ): void {
+    let isDragging = false;
+    let insertAt = -1;
+
+    const clearDropIndicators = () => {
+      this.tabbarEl
+        .querySelectorAll(".tab-btn.drop-before, .tab-btn.drop-after")
+        .forEach((el) => el.classList.remove("drop-before", "drop-after"));
+    };
+
+    const onMove = (ev: MouseEvent) => {
+      if (!isDragging) {
+        if (Math.abs(ev.clientX - startX) < 5) return;
+        isDragging = true;
+        draggedEl.classList.add("dragging");
+        this.tabbarEl.classList.add("tabbar-dragging");
+      }
+
+      clearDropIndicators();
+      const tabEls = Array.from(
+        this.tabbarEl.querySelectorAll<HTMLElement>(".tab-btn")
+      );
+      if (tabEls.length === 0) return;
+
+      let targetIdx = tabEls.length;
+      for (let i = 0; i < tabEls.length; i++) {
+        const rect = tabEls[i].getBoundingClientRect();
+        if (ev.clientX < rect.left + rect.width / 2) {
+          targetIdx = i;
+          break;
+        }
+      }
+
+      insertAt = targetIdx;
+      if (targetIdx < tabEls.length) {
+        tabEls[targetIdx].classList.add("drop-before");
+      } else {
+        tabEls[tabEls.length - 1].classList.add("drop-after");
+      }
+    };
+
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      clearDropIndicators();
+      draggedEl.classList.remove("dragging");
+      this.tabbarEl.classList.remove("tabbar-dragging");
+
+      if (!isDragging || insertAt < 0) return;
+      this.suppressTabClick = true;
+      window.setTimeout(() => {
+        this.suppressTabClick = false;
+      }, 0);
+
+      const fromIdx = this.tabs.findIndex((t) => t.id === draggedId);
+      if (fromIdx < 0) return;
+      let toIdx = insertAt;
+      if (toIdx > fromIdx) toIdx -= 1;
+      if (toIdx === fromIdx) return;
+
+      const [moved] = this.tabs.splice(fromIdx, 1);
+      this.tabs.splice(toIdx, 0, moved);
+      this.renderTabs();
+      void this.syncSessionFiles();
+    };
+
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
   }
 
   private closeContextMenu(): void {
@@ -632,6 +726,11 @@ class SifreliApp {
     addSep();
     addItem("Close", () => void this.closeTab(tab.id));
     addItem(
+      "Reopen Closed Tab",
+      () => void this.reopenClosedTab(),
+      this.closedTabHistory.length === 0
+    );
+    addItem(
       "Close Others",
       () => void this.closeOtherTabs(tab.id),
       this.tabs.length <= 1
@@ -685,8 +784,8 @@ class SifreliApp {
     addItem("Undo", "Ctrl+Z", () => this.editor.undo(), readOnly);
     addItem("Redo", "Ctrl+Y", () => this.editor.redo(), readOnly);
     addSep();
-    addItem("Cut", "Ctrl+X", () => void this.editor.cut(), readOnly || !hasSelection);
-    addItem("Copy", "Ctrl+C", () => void this.editor.copy(), !hasSelection);
+    addItem("Cut", "Ctrl+X", () => void this.editor.cut(), readOnly);
+    addItem("Copy", "Ctrl+C", () => void this.editor.copy());
     addItem("Paste", "Ctrl+V", () => void this.editor.paste(), readOnly);
     addItem("Select All", "Ctrl+A", () => this.editor.selectAll());
     addSep();
@@ -773,6 +872,68 @@ class SifreliApp {
     const isArch = this.isArchivedTab(tab);
     this.toolbar?.setArchiveState(Boolean(tab) && !isArch, isArch);
     this.toolbar?.setWordWrapActive(Boolean(tab?.wordWrap));
+    this.statusEolEl.textContent = tab?.lineEnding ?? "CRLF";
+  }
+
+  private recordClosedTab(filePath: string | null): void {
+    if (!filePath) return;
+    const lower = filePath.toLowerCase();
+    this.closedTabHistory = this.closedTabHistory.filter(
+      (p) => p.toLowerCase() !== lower
+    );
+    this.closedTabHistory.push(filePath);
+    if (this.closedTabHistory.length > 30) {
+      this.closedTabHistory.shift();
+    }
+  }
+
+  private async reopenClosedTab(): Promise<void> {
+    while (this.closedTabHistory.length > 0) {
+      const next = this.closedTabHistory.pop()!;
+      const alreadyOpen = this.tabs.some(
+        (t) => t.filePath && t.filePath.toLowerCase() === next.toLowerCase()
+      );
+      if (alreadyOpen) continue;
+      await this.openFilePath(next);
+      return;
+    }
+    this.toast.show("No recently closed files to reopen.", "info", 2200);
+  }
+
+  private cycleTab(delta: 1 | -1): void {
+    if (this.tabs.length <= 1) return;
+    const idx = this.tabs.findIndex((t) => t.id === this.activeTabId);
+    const cur = idx < 0 ? 0 : idx;
+    const nextIdx = (cur + delta + this.tabs.length) % this.tabs.length;
+    this.activateTab(this.tabs[nextIdx].id);
+  }
+
+  private formatContentWithEol(raw: string, eol: "CRLF" | "LF"): string {
+    const lf = raw.replace(/\r\n/g, "\n");
+    return eol === "CRLF" ? lf.replace(/\n/g, "\r\n") : lf;
+  }
+
+  private toggleActiveLineEnding(): void {
+    const tab = this.activeTab();
+    if (!tab) return;
+    if (this.isTabReadOnly(tab)) {
+      this.toast.show(
+        "This tab is Read-Only. Disable Read-Only to change line endings.",
+        "info",
+        2800
+      );
+      return;
+    }
+    tab.lineEnding = tab.lineEnding === "CRLF" ? "LF" : "CRLF";
+    tab.isModified = true;
+    this.renderTabs();
+    this.updateWindowTitle();
+    this.updateStatusBar();
+    this.toast.show(
+      `Line endings switched to ${tab.lineEnding}.`,
+      "info",
+      2000
+    );
   }
 
   public async closeTab(tabId: string): Promise<boolean> {
@@ -791,6 +952,7 @@ class SifreliApp {
     }
 
     await invoke("cmd_clear_tab_password", { tabId: tab.id });
+    this.recordClosedTab(tab.filePath);
     this.tabs.splice(idx, 1);
 
     if (this.tabs.length === 0) {
@@ -820,6 +982,7 @@ class SifreliApp {
         }
       }
       await invoke("cmd_clear_tab_password", { tabId: tab.id });
+      this.recordClosedTab(tab.filePath);
       this.tabs.shift();
     }
     this.activeTabId = null;
@@ -992,6 +1155,7 @@ class SifreliApp {
         fontZoom: this.settings.editor_font_zoom || 0,
         wordWrap: false,
         readOnly: false,
+        lineEnding: "CRLF",
         metadata: emptyFileMetadata(),
         editorState: this.editor.createState(""),
       };
@@ -1008,6 +1172,11 @@ class SifreliApp {
     tab.readOnly =
       Boolean(tab.metadata.read_only) ||
       this.isPathInReadOnlySettings(resp.path);
+    tab.lineEnding = resp.content.includes("\r\n")
+      ? "CRLF"
+      : resp.content.includes("\n")
+        ? "LF"
+        : "CRLF";
     const effectiveReadOnly = this.isTabReadOnly(tab);
     tab.editorState = this.editor.createState(
       resp.content,
@@ -1096,10 +1265,11 @@ class SifreliApp {
         ? targetPath.toLowerCase().endsWith(FILE_EXTENSION)
         : tab.isEncrypted;
 
-    const content =
+    const rawContent =
       tab.id === this.activeTabId
         ? this.editor.getText()
         : tab.editorState.doc.toString();
+    const content = this.formatContentWithEol(rawContent, tab.lineEnding ?? "CRLF");
 
     let explicitPassword: string | null = null;
     let useMaster = false;
@@ -1428,6 +1598,12 @@ class SifreliApp {
 
       addItem("New", "Ctrl+N", () => this.newTab());
       addItem("Open...", "Ctrl+O", () => void this.openFilePicker());
+      addItem(
+        "Reopen Closed Tab",
+        "Ctrl+Shift+T",
+        () => void this.reopenClosedTab(),
+        this.closedTabHistory.length === 0
+      );
       addItem("Close", "Ctrl+W", () => {
         const cur = this.activeTab();
         if (cur) void this.closeTab(cur.id);
@@ -1704,6 +1880,43 @@ class SifreliApp {
           () => this.editor.moveLineDown(),
           readOnly
         );
+        addMenuSep(sub);
+        addMenuItem(
+          sub,
+          "Sort Lines Ascending (A–Z)",
+          "",
+          () => this.editor.sortLines(false),
+          readOnly
+        );
+        addMenuItem(
+          sub,
+          "Sort Lines Descending (Z–A)",
+          "",
+          () => this.editor.sortLines(true),
+          readOnly
+        );
+        addMenuSep(sub);
+        addMenuItem(
+          sub,
+          "Remove Duplicate Lines",
+          "",
+          () => this.editor.removeDuplicateLines(),
+          readOnly
+        );
+        addMenuItem(
+          sub,
+          "Remove Empty Lines",
+          "",
+          () => this.editor.removeEmptyLines(),
+          readOnly
+        );
+        addMenuItem(
+          sub,
+          "Trim Trailing Spaces",
+          "",
+          () => this.editor.trimTrailingWhitespace(),
+          readOnly
+        );
       });
 
       addSubMenu(drop, "Convert", (sub) => {
@@ -1884,6 +2097,14 @@ class SifreliApp {
         false,
         Boolean(this.activeTab()?.wordWrap)
       );
+      addMenuItem(
+        drop,
+        "Show Whitespace",
+        "",
+        () => void this.toggleShowWhitespace(),
+        false,
+        Boolean(this.settings.show_whitespace)
+      );
       addMenuSep(drop);
 
       addSubMenu(drop, "Editor Font", (sub) => {
@@ -1982,6 +2203,20 @@ class SifreliApp {
         addMenuItem(sub, "Last modified", "", () => this.sortTabs("modified"));
       });
       addMenuItem(drop, "Windows...", "", () => void this.openWindowsDialog());
+      addMenuItem(
+        drop,
+        "Next Tab",
+        "Ctrl+Tab",
+        () => this.cycleTab(1),
+        this.tabs.length <= 1
+      );
+      addMenuItem(
+        drop,
+        "Previous Tab",
+        "Ctrl+Shift+Tab",
+        () => this.cycleTab(-1),
+        this.tabs.length <= 1
+      );
       addMenuItem(
         drop,
         "Always on Top",
@@ -2196,6 +2431,11 @@ class SifreliApp {
     tab.readOnly =
       Boolean(tab.metadata.read_only) ||
       this.isPathInReadOnlySettings(resp.path);
+    tab.lineEnding = resp.content.includes("\r\n")
+      ? "CRLF"
+      : resp.content.includes("\n")
+        ? "LF"
+        : "CRLF";
     const effectiveReadOnly = this.isTabReadOnly(tab);
     tab.editorState = this.editor.createState(
       resp.content,
@@ -2227,10 +2467,11 @@ class SifreliApp {
     });
     if (!dlg.accepted) return;
 
-    const content =
+    const rawContent =
       tab.id === this.activeTabId
         ? this.editor.getText()
         : tab.editorState.doc.toString();
+    const content = this.formatContentWithEol(rawContent, tab.lineEnding ?? "CRLF");
     const saveMeta = {
       ...tab.metadata,
       word_wrap: Boolean(tab.wordWrap),
@@ -2543,6 +2784,7 @@ class SifreliApp {
       }
     });
     this.renderTabs();
+    void this.syncSessionFiles();
   }
 
   private applyTabOrder(orderedIds: string[]): void {
@@ -2558,6 +2800,7 @@ class SifreliApp {
     for (const t of byId.values()) next.push(t);
     this.tabs = next;
     this.renderTabs();
+    void this.syncSessionFiles();
   }
 
   private async toggleAlwaysOnTop(): Promise<void> {
@@ -2652,6 +2895,12 @@ class SifreliApp {
       this.renderTabs();
       this.updateWindowTitle();
     }
+  }
+
+  private async toggleShowWhitespace(): Promise<void> {
+    this.settings.show_whitespace = !this.settings.show_whitespace;
+    this.editor.setShowWhitespace(this.settings.show_whitespace);
+    await this.saveSettingsNow();
   }
 
   private async selectFontPreset(idx: number): Promise<void> {
@@ -2821,10 +3070,11 @@ class SifreliApp {
     }
 
     const sourcePath = tab.filePath;
-    const content =
+    const rawContent =
       tab.id === this.activeTabId
         ? this.editor.getText()
         : tab.editorState.doc.toString();
+    const content = this.formatContentWithEol(rawContent, tab.lineEnding ?? "CRLF");
 
     let explicitPassword: string | null = null;
     let useMaster = false;
@@ -3172,6 +3422,7 @@ class SifreliApp {
       fontZoom: 0,
       wordWrap: false,
       readOnly: true,
+      lineEnding: "CRLF",
       metadata: emptyFileMetadata(),
       editorState: this.editor.createState(text, true),
       customTitle: "Keyboard Map",
@@ -3284,6 +3535,20 @@ class SifreliApp {
       }
 
       if (!e.ctrlKey) return;
+      if (e.key === "Tab" && !e.altKey) {
+        if (!document.querySelector(".modal-backdrop")) {
+          e.preventDefault();
+          this.cycleTab(e.shiftKey ? -1 : 1);
+        }
+        return;
+      }
+      if (key === "t" && e.shiftKey && !e.altKey) {
+        if (!document.querySelector(".modal-backdrop")) {
+          e.preventDefault();
+          void this.reopenClosedTab();
+        }
+        return;
+      }
       if (key === "n" && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         this.newTab();

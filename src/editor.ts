@@ -30,6 +30,7 @@ import {
   GutterMarker,
   highlightActiveLine,
   highlightActiveLineGutter,
+  highlightWhitespace,
   keymap,
   lineNumbers,
   rectangularSelection,
@@ -253,9 +254,11 @@ export class SifreliEditor {
   private readonly fontComp = new Compartment();
   private readonly readOnlyComp = new Compartment();
   private readonly wordWrapComp = new Compartment();
+  private readonly whitespaceComp = new Compartment();
   private readonly callbacks: EditorCallbacks;
   private showLineNumbers: boolean;
   private showCursorIndicator: boolean;
+  private showWhitespace: boolean;
   private fontFamily: string;
   private fontSizePt: number;
   private overwriteMode = false;
@@ -266,6 +269,7 @@ export class SifreliEditor {
     opts: {
       showLineNumbers: boolean;
       showCursorIndicator: boolean;
+      showWhitespace: boolean;
       fontFamily: string;
       fontSizePt: number;
     },
@@ -273,6 +277,7 @@ export class SifreliEditor {
   ) {
     this.showLineNumbers = opts.showLineNumbers;
     this.showCursorIndicator = opts.showCursorIndicator;
+    this.showWhitespace = opts.showWhitespace;
     this.fontFamily = opts.fontFamily;
     this.fontSizePt = opts.fontSizePt;
     this.callbacks = callbacks;
@@ -324,6 +329,9 @@ export class SifreliEditor {
         this.fontComp.of(this.fontExtension()),
         this.readOnlyComp.of(EditorState.readOnly.of(readOnly)),
         this.wordWrapComp.of(wordWrap ? EditorView.lineWrapping : []),
+        this.whitespaceComp.of(
+          this.showWhitespace ? highlightWhitespace() : []
+        ),
         EditorState.transactionFilter.of((tr) => {
           if (
             !this.overwriteMode ||
@@ -378,6 +386,26 @@ export class SifreliEditor {
             key: "Insert",
             run: () => {
               this.toggleOverwriteMode();
+              return true;
+            },
+          },
+          {
+            key: "Mod-c",
+            run: () => {
+              if (!this.view.state.selection.ranges.every((r) => r.empty)) {
+                return false;
+              }
+              void this.copy();
+              return true;
+            },
+          },
+          {
+            key: "Mod-x",
+            run: () => {
+              if (!this.view.state.selection.ranges.every((r) => r.empty)) {
+                return false;
+              }
+              void this.cut();
               return true;
             },
           },
@@ -448,9 +476,21 @@ export class SifreliEditor {
         this.wordWrapComp.reconfigure(
           wordWrap ? EditorView.lineWrapping : []
         ),
+        this.whitespaceComp.reconfigure(
+          this.showWhitespace ? highlightWhitespace() : []
+        ),
       ],
     });
     this.emitCursor(this.view.state);
+  }
+
+  public setShowWhitespace(show: boolean): void {
+    this.showWhitespace = show;
+    this.view.dispatch({
+      effects: this.whitespaceComp.reconfigure(
+        show ? highlightWhitespace() : []
+      ),
+    });
   }
 
   public setWordWrap(enabled: boolean): void {
@@ -607,18 +647,103 @@ export class SifreliEditor {
     this.view.focus();
   }
 
+  private transformLines(fn: (lines: string[]) => string[]): boolean {
+    if (this.view.state.readOnly) return false;
+    const state = this.view.state;
+    const doc = state.doc;
+    const main = state.selection.main;
+    const selStartLine = doc.lineAt(main.from).number;
+    const selEndPos =
+      main.to > main.from && main.to === doc.lineAt(main.to).from
+        ? main.to - 1
+        : main.to;
+    const selEndLine = doc.lineAt(selEndPos).number;
+    const useSelection = !main.empty && selEndLine > selStartLine;
+
+    const firstNum = useSelection ? selStartLine : 1;
+    const lastNum = useSelection ? selEndLine : doc.lines;
+    const firstLine = doc.line(firstNum);
+    const lastLine = doc.line(lastNum);
+
+    const originalLines: string[] = [];
+    for (let ln = firstNum; ln <= lastNum; ln++) {
+      originalLines.push(doc.line(ln).text);
+    }
+    const nextLines = fn(originalLines);
+    const prevText = doc.sliceString(firstLine.from, lastLine.to);
+    const nextText = nextLines.join("\n");
+    if (nextText === prevText) {
+      this.view.focus();
+      return false;
+    }
+
+    this.view.dispatch({
+      changes: { from: firstLine.from, to: lastLine.to, insert: nextText },
+      selection: useSelection
+        ? EditorSelection.range(firstLine.from, firstLine.from + nextText.length)
+        : EditorSelection.cursor(Math.min(main.head, firstLine.from + nextText.length)),
+    });
+    this.view.focus();
+    return true;
+  }
+
+  public sortLines(descending = false): boolean {
+    const dir = descending ? -1 : 1;
+    return this.transformLines((lines) =>
+      [...lines].sort(
+        (a, b) =>
+          a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }) *
+          dir
+      )
+    );
+  }
+
+  public removeDuplicateLines(): boolean {
+    return this.transformLines((lines) => {
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const line of lines) {
+        if (!seen.has(line)) {
+          seen.add(line);
+          out.push(line);
+        }
+      }
+      return out;
+    });
+  }
+
+  public removeEmptyLines(): boolean {
+    return this.transformLines((lines) =>
+      lines.filter((line) => line.trim().length > 0)
+    );
+  }
+
+  public trimTrailingWhitespace(): boolean {
+    return this.transformLines((lines) =>
+      lines.map((line) => line.replace(/[ \t]+$/g, ""))
+    );
+  }
+
   public selectAll(): void {
     cmSelectAll(this.view);
     this.view.focus();
   }
 
-  public async copy(): Promise<void> {
-    const sel = this.getSelectedText();
-    if (!sel) return;
+  private async writeClipboardText(text: string): Promise<void> {
     try {
-      await navigator.clipboard.writeText(sel);
+      await navigator.clipboard.writeText(text);
     } catch {
       document.execCommand("copy");
+    }
+  }
+
+  public async copy(): Promise<void> {
+    const sel = this.getSelectedText();
+    if (sel) {
+      await this.writeClipboardText(sel);
+    } else {
+      const line = this.view.state.doc.lineAt(this.view.state.selection.main.head);
+      await this.writeClipboardText(`${line.text}\n`);
     }
     this.view.focus();
   }
@@ -626,12 +751,13 @@ export class SifreliEditor {
   public async cut(): Promise<void> {
     if (this.view.state.readOnly) return;
     const sel = this.getSelectedText();
-    if (!sel) return;
-    try {
-      await navigator.clipboard.writeText(sel);
+    if (sel) {
+      await this.writeClipboardText(sel);
       this.view.dispatch(this.view.state.replaceSelection(""));
-    } catch {
-      document.execCommand("cut");
+    } else {
+      const line = this.view.state.doc.lineAt(this.view.state.selection.main.head);
+      await this.writeClipboardText(`${line.text}\n`);
+      cmDeleteLine(this.view);
     }
     this.view.focus();
   }

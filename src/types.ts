@@ -68,6 +68,7 @@ export interface AppSettings {
   show_line_numbers: boolean;
   show_ruler: boolean;
   show_cursor_indicator: boolean;
+  show_whitespace: boolean;
   editor_font_preset: number;
   editor_font_zoom: number;
   zoom_with_ctrl_wheel: boolean;
@@ -148,6 +149,7 @@ export interface TabDoc {
   fontZoom: number;
   wordWrap: boolean;
   readOnly: boolean;
+  lineEnding: "CRLF" | "LF";
   scrollTop?: number;
   scrollLeft?: number;
   metadata: FileMetadata;

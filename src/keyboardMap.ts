@@ -5,6 +5,7 @@ export function buildKeyboardMapText(): string {
       [
         ["New", "Ctrl+N"],
         ["Open...", "Ctrl+O"],
+        ["Reopen Closed Tab", "Ctrl+Shift+T"],
         ["Close", "Ctrl+W"],
         ["Save", "Ctrl+S"],
         ["Save All", "Ctrl+Alt+S"],
@@ -72,6 +73,13 @@ export function buildKeyboardMapText(): string {
       [
         ["Settings...", "Ctrl+,"],
         ["Lock Editor", "Ctrl+Alt+L"],
+      ],
+    ],
+    [
+      "Window",
+      [
+        ["Next Tab", "Ctrl+Tab"],
+        ["Previous Tab", "Ctrl+Shift+Tab"],
       ],
     ],
     [
