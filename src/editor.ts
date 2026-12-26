@@ -196,6 +196,71 @@ function isWordChar(ch: string): boolean {
   return /[\p{L}\p{N}_]/u.test(ch);
 }
 
+const graphemeSegmenter: Intl.Segmenter | null =
+  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter("en", { granularity: "grapheme" })
+    : null;
+
+function countGraphemes(text: string): number {
+  if (!text) return 0;
+  if (graphemeSegmenter) {
+    let n = 0;
+    for (const _ of graphemeSegmenter.segment(text)) n++;
+    return n;
+  }
+  let n = 0;
+  for (let i = 0; i < text.length; ) {
+    const cp = text.codePointAt(i)!;
+    i += cp > 0xffff ? 2 : 1;
+    n++;
+  }
+  return n;
+}
+
+/** Returns UTF-16 code-unit length of the next `count` grapheme clusters starting at `offset` in `lineText`. */
+function graphemeSpanLength(lineText: string, offset: number, count: number): number {
+  if (count <= 0 || offset >= lineText.length) return 0;
+  const tail = lineText.slice(offset);
+  if (graphemeSegmenter) {
+    let seen = 0;
+    let totalLen = 0;
+    for (const seg of graphemeSegmenter.segment(tail)) {
+      totalLen += seg.segment.length;
+      seen++;
+      if (seen >= count) break;
+    }
+    return totalLen;
+  }
+  let seen = 0;
+  let pos = 0;
+  while (pos < tail.length && seen < count) {
+    const cp = tail.codePointAt(pos)!;
+    pos += cp > 0xffff ? 2 : 1;
+    seen++;
+  }
+  return pos;
+}
+
+const MAX_PREVIEW_CHARS = 240;
+
+function buildPreviewSnippet(lineText: string, matchFrom: number, matchTo: number): string {
+  const trimmed = lineText.trim();
+  if (trimmed.length <= MAX_PREVIEW_CHARS) return trimmed;
+  let winStart = Math.max(0, matchFrom - 80);
+  // Avoid splitting a surrogate pair at winStart
+  if (winStart > 0 && winStart < lineText.length) {
+    const code = lineText.charCodeAt(winStart);
+    if (code >= 0xdc00 && code <= 0xdfff) winStart--;
+  }
+  let winEnd = Math.min(lineText.length, Math.max(winStart + MAX_PREVIEW_CHARS, matchTo));
+  if (winEnd > winStart && winEnd < lineText.length) {
+    const code = lineText.charCodeAt(winEnd - 1);
+    if (code >= 0xd800 && code <= 0xdbff) winEnd++;
+  }
+  const snippet = lineText.slice(winStart, winEnd).trim();
+  return `${winStart > 0 ? "…" : ""}${snippet}${winEnd < lineText.length ? "…" : ""}`;
+}
+
 function findAllMatchRanges(
   text: string,
   query: string,
@@ -430,7 +495,13 @@ export class SifreliEditor {
           tr.changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
             if (fromA === toA && inserted.lines === 1 && inserted.length > 0) {
               const line = tr.startState.doc.lineAt(fromA);
-              const overwriteLen = Math.min(inserted.length, line.to - fromA);
+              const offsetInLine = fromA - line.from;
+              const insertedGraphemes = countGraphemes(inserted.toString());
+              const overwriteLen = graphemeSpanLength(
+                line.text,
+                offsetInLine,
+                insertedGraphemes
+              );
               if (overwriteLen > 0) {
                 specs.push({
                   from: fromA,
@@ -1080,21 +1151,96 @@ export class SifreliEditor {
     const state = this.view.state;
     const main = state.selection.main;
     const isSelection = !main.empty;
-    const text = isSelection
-      ? state.sliceDoc(main.from, main.to)
-      : state.doc.toString();
-    const utf8Bytes = new TextEncoder().encode(text).length;
-    const trimmed = text.trim();
-    const words = trimmed ? trimmed.split(/\s+/).length : 0;
-    const lines = isSelection
-      ? text.split("\n").length
-      : state.doc.lines;
+    const from = isSelection ? main.from : 0;
+    const to = isSelection ? main.to : state.doc.length;
+
+    let chars = 0;
+    let utf8Bytes = 0;
+    let words = 0;
+    let lines = 1;
+    let inWord = false;
+    let pendingHighSurrogate = false;
+
+    const iter = state.doc.iterRange(from, to);
+    while (!iter.next().done) {
+      if (iter.lineBreak) {
+        if (pendingHighSurrogate) {
+          chars++;
+          utf8Bytes += 3;
+          pendingHighSurrogate = false;
+        }
+        chars++;
+        utf8Bytes++;
+        lines++;
+        inWord = false;
+        continue;
+      }
+      const chunk = iter.value;
+      for (let i = 0; i < chunk.length; i++) {
+        const code = chunk.charCodeAt(i);
+        if (pendingHighSurrogate) {
+          pendingHighSurrogate = false;
+          if (code >= 0xdc00 && code <= 0xdfff) {
+            chars++;
+            utf8Bytes += 4;
+            if (!inWord) {
+              words++;
+              inWord = true;
+            }
+            continue;
+          }
+          // Unpaired high surrogate followed by non-low-surrogate
+          chars++;
+          utf8Bytes += 3;
+          if (!inWord) {
+            words++;
+            inWord = true;
+          }
+        }
+        if (code >= 0xd800 && code <= 0xdbff) {
+          pendingHighSurrogate = true;
+          continue;
+        }
+        chars++;
+        if (code <= 0x7f) {
+          utf8Bytes += 1;
+          const isWs =
+            code === 0x20 ||
+            code === 0x09 ||
+            code === 0x0a ||
+            code === 0x0d ||
+            code === 0x0b ||
+            code === 0x0c;
+          if (isWs) {
+            inWord = false;
+          } else if (!inWord) {
+            words++;
+            inWord = true;
+          }
+        } else {
+          utf8Bytes += code <= 0x7ff ? 2 : 3;
+          const isWs = /\s/.test(chunk[i]);
+          if (isWs) {
+            inWord = false;
+          } else if (!inWord) {
+            words++;
+            inWord = true;
+          }
+        }
+      }
+    }
+    if (pendingHighSurrogate) {
+      chars++;
+      utf8Bytes += 3;
+      if (!inWord) words++;
+    }
+
     return {
       isSelection,
-      chars: Array.from(text).length,
+      chars,
       utf8Bytes,
       words,
-      lines,
+      lines: isSelection ? lines : state.doc.lines,
     };
   }
 
@@ -1312,10 +1458,16 @@ export class SifreliEditor {
     text: string,
     query: string,
     caseSensitive: boolean,
-    wholeWord: boolean
-  ): Array<{ line: number; col: number; preview: string }> {
-    const results: Array<{ line: number; col: number; preview: string }> = [];
-    if (!query) return results;
+    wholeWord: boolean,
+    maxCollect = Infinity
+  ): Array<{ line: number; col: number; length: number; preview: string }> {
+    const results: Array<{
+      line: number;
+      col: number;
+      length: number;
+      preview: string;
+    }> = [];
+    if (!query || maxCollect <= 0) return results;
     const lines = text.split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
       const lineText = lines[i];
@@ -1326,14 +1478,61 @@ export class SifreliEditor {
         wholeWord
       );
       for (const m of lineMatches) {
+        if (results.length >= maxCollect) {
+          return results;
+        }
         results.push({
           line: i + 1,
           col: m.from,
-          preview: lineText.trim(),
+          length: m.to - m.from,
+          preview: buildPreviewSnippet(lineText, m.from, m.to),
         });
       }
     }
     return results;
+  }
+
+  public static countAndCollectLineMatchesInText(
+    text: string,
+    query: string,
+    caseSensitive: boolean,
+    wholeWord: boolean,
+    maxCollect: number
+  ): {
+    hits: Array<{ line: number; col: number; length: number; preview: string }>;
+    totalMatches: number;
+  } {
+    const hits: Array<{
+      line: number;
+      col: number;
+      length: number;
+      preview: string;
+    }> = [];
+    let totalMatches = 0;
+    if (!query) return { hits, totalMatches };
+    const lines = text.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const lineText = lines[i];
+      const lineMatches = findAllMatchRanges(
+        lineText,
+        query,
+        caseSensitive,
+        wholeWord
+      );
+      totalMatches += lineMatches.length;
+      if (hits.length < maxCollect) {
+        for (const m of lineMatches) {
+          if (hits.length >= maxCollect) break;
+          hits.push({
+            line: i + 1,
+            col: m.from,
+            length: m.to - m.from,
+            preview: buildPreviewSnippet(lineText, m.from, m.to),
+          });
+        }
+      }
+    }
+    return { hits, totalMatches };
   }
 
   private emitCursor(state: EditorState): void {

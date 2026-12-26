@@ -41,6 +41,7 @@ import {
   type AppSettings,
   type ArchiveFileResponse,
   type ArchivedFileEntry,
+  type FileStamp,
   type OpenFileResponse,
   type SaveFileResponse,
   type TabDoc,
@@ -1151,7 +1152,11 @@ class SifreliApp {
       async () => {
         if (!tab.filePath) return;
         try {
-          await navigator.clipboard.writeText(tab.filePath);
+          try {
+            await invoke("cmd_copy_sensitive_text", { text: tab.filePath });
+          } catch {
+            await navigator.clipboard.writeText(tab.filePath);
+          }
           this.toast.show("File path copied to clipboard.", "info", 2200);
         } catch {
           // ignore
@@ -1342,7 +1347,8 @@ class SifreliApp {
 
   private cycleTab(delta: 1 | -1): void {
     if (this.tabs.length <= 1) return;
-    const idx = this.tabs.findIndex((t) => t.id === this.activeTabId);
+    const currentId = this.activeTab()?.id ?? this.activeTabId;
+    const idx = this.tabs.findIndex((t) => t.id === currentId);
     const cur = idx < 0 ? 0 : idx;
     const nextIdx = (cur + delta + this.tabs.length) % this.tabs.length;
     this.activateTab(this.tabs[nextIdx].id);
@@ -1378,7 +1384,11 @@ class SifreliApp {
     );
   }
 
-  public async closeTab(tabId: string, force = false): Promise<boolean> {
+  public async closeTab(
+    tabId: string,
+    force = false,
+    recordHistory = true
+  ): Promise<boolean> {
     const idx = this.tabs.findIndex((t) => t.id === tabId);
     if (idx < 0) return true;
     const tab = this.tabs[idx];
@@ -1403,7 +1413,9 @@ class SifreliApp {
     }
 
     await invoke("cmd_clear_tab_password", { tabId: tab.id });
-    this.recordClosedTab(tab.filePath);
+    if (recordHistory) {
+      this.recordClosedTab(tab.filePath);
+    }
     this.tabs.splice(idx, 1);
 
     if (this.tabs.length === 0) {
@@ -1640,6 +1652,8 @@ class SifreliApp {
     tab.isModified = false;
     tab.editVersion = 0;
     tab.mtime = resp.mtime;
+    tab.mtimeNanos = resp.mtime_nanos ?? 0;
+    tab.fileSize = resp.file_size ?? 0;
     tab.encoding = resp.is_encrypted ? "utf8" : (resp.encoding ?? "utf8");
     tab.metadata = resp.metadata ?? emptyFileMetadata();
     tab.wordWrap = Boolean(tab.metadata.word_wrap);
@@ -1664,9 +1678,11 @@ class SifreliApp {
     }
     this.activeTabId = tab.id;
     this.setFocusedPane("left");
-    this.suppressingDirty = true;
-    this.primaryEditor.setState(tab.editorState, effectiveReadOnly, tab.wordWrap);
-    this.suppressingDirty = false;
+    if (!this.lockScreen?.isLocked()) {
+      this.suppressingDirty = true;
+      this.primaryEditor.setState(tab.editorState, effectiveReadOnly, tab.wordWrap);
+      this.suppressingDirty = false;
+    }
     this.deletedNotifiedPaths.delete(resp.path.toLowerCase());
     this.renderTabs();
     this.renderRightPaneHeader();
@@ -1675,7 +1691,13 @@ class SifreliApp {
     await this.recordRecentFile(resp.path);
     await this.syncSessionFiles();
 
-    if (!resp.is_encrypted) {
+    if (resp.disk_readonly && !this.isArchivedTab(tab)) {
+      this.toast.show(
+        `'${basename(resp.path)}' is marked Read-Only on disk. Use Save As... or clear the Read-Only attribute to save.`,
+        "warning",
+        5200
+      );
+    } else if (!resp.is_encrypted) {
       this.toast.show("This file is not encrypted.", "warning", 4200);
     }
     return tab;
@@ -1858,13 +1880,17 @@ class SifreliApp {
         const editedDuringSave = (tab.editVersion ?? 0) !== versionAtSaveStart;
         tab.isModified = editedDuringSave;
         tab.mtime = saveRes.mtime;
+        tab.mtimeNanos = saveRes.mtime_nanos ?? 0;
+        tab.fileSize = saveRes.file_size ?? 0;
         if (!editedDuringSave) {
           tab.metadata = saveMeta;
         }
         this.deletedNotifiedPaths.delete(targetPath.toLowerCase());
-        const targetEd = this.editorForTab(tab.id);
-        if (targetEd) {
-          targetEd.setReadOnly(this.isTabReadOnly(tab));
+        if (!this.lockScreen?.isLocked()) {
+          const targetEd = this.editorForTab(tab.id);
+          if (targetEd) {
+            targetEd.setReadOnly(this.isTabReadOnly(tab));
+          }
         }
         this.renderTabs();
         this.renderRightPaneHeader();
@@ -2833,10 +2859,10 @@ class SifreliApp {
     }
     this.checkingExternalChange = true;
     try {
-      const diskMtime = await invoke<number | null>("cmd_check_file_mtime", {
+      const diskStamp = await invoke<FileStamp | null>("cmd_check_file_mtime", {
         path: tab.filePath,
       });
-      if (diskMtime === null) {
+      if (diskStamp === null) {
         const key = tab.filePath.toLowerCase();
         if (!this.deletedNotifiedPaths.has(key)) {
           this.deletedNotifiedPaths.add(key);
@@ -2851,7 +2877,11 @@ class SifreliApp {
       }
 
       this.deletedNotifiedPaths.delete(tab.filePath.toLowerCase());
-      if (diskMtime === tab.mtime) {
+      if (
+        diskStamp.mtime_secs === tab.mtime &&
+        diskStamp.mtime_nanos === (tab.mtimeNanos ?? 0) &&
+        diskStamp.size === (tab.fileSize ?? 0)
+      ) {
         return "unchanged";
       }
 
@@ -2867,7 +2897,9 @@ class SifreliApp {
       if (choice === "cancel") {
         return "cancelled";
       }
-      tab.mtime = diskMtime;
+      tab.mtime = diskStamp.mtime_secs;
+      tab.mtimeNanos = diskStamp.mtime_nanos;
+      tab.fileSize = diskStamp.size;
       if (!fromSave) {
         this.markTabDirty(tab);
       }
@@ -2935,6 +2967,8 @@ class SifreliApp {
     tab.isModified = false;
     tab.editVersion = 0;
     tab.mtime = resp.mtime;
+    tab.mtimeNanos = resp.mtime_nanos ?? 0;
+    tab.fileSize = resp.file_size ?? 0;
     tab.encoding = resp.is_encrypted ? "utf8" : (resp.encoding ?? "utf8");
     tab.metadata = resp.metadata ?? emptyFileMetadata();
     tab.wordWrap = Boolean(tab.metadata.word_wrap);
@@ -2953,11 +2987,13 @@ class SifreliApp {
       tab.wordWrap
     );
 
-    const targetEd = this.editorForTab(tab.id);
-    if (targetEd) {
-      this.suppressingDirty = true;
-      targetEd.setState(tab.editorState, effectiveReadOnly, tab.wordWrap);
-      this.suppressingDirty = false;
+    if (!this.lockScreen?.isLocked()) {
+      const targetEd = this.editorForTab(tab.id);
+      if (targetEd) {
+        this.suppressingDirty = true;
+        targetEd.setState(tab.editorState, effectiveReadOnly, tab.wordWrap);
+        this.suppressingDirty = false;
+      }
     }
     this.renderTabs();
     this.renderRightPaneHeader();
@@ -3014,6 +3050,8 @@ class SifreliApp {
         const editedDuringSave = (tab.editVersion ?? 0) !== versionAtSaveStart;
         tab.isModified = editedDuringSave;
         tab.mtime = saveRes.mtime;
+        tab.mtimeNanos = saveRes.mtime_nanos ?? 0;
+        tab.fileSize = saveRes.file_size ?? 0;
         if (!editedDuringSave) {
           tab.metadata = saveMeta;
         }
@@ -3319,6 +3357,7 @@ class SifreliApp {
     }
     for (const t of byId.values()) next.push(t);
     this.tabs = next;
+    this.normalizePinnedTabOrder();
     this.renderTabs();
     void this.syncSessionFiles();
   }
@@ -3610,7 +3649,7 @@ class SifreliApp {
       });
       if (hasSession) {
         useSessionPassword = true;
-      } else if (this.autoMasterActive()) {
+      } else if (this.autoMasterActive() && tab.usedMasterPassword) {
         useMaster = true;
       } else {
         const dlg = await showPasswordDialog({
@@ -3665,7 +3704,7 @@ class SifreliApp {
           );
           await this.saveSettingsNow();
           tab.isModified = false;
-          await this.closeTab(tab.id, true);
+          await this.closeTab(tab.id, true, false);
           this.toast.show(`Moved '${basename(sourcePath)}' to archive.`, "success");
         } else {
           this.toast.show(`Copied '${basename(sourcePath)}' to archive.`, "success");
@@ -3746,7 +3785,7 @@ class SifreliApp {
             (t) => t.filePath && t.filePath.toLowerCase() === entry.path.toLowerCase()
           );
           if (openArch && !openArch.isModified) {
-            await this.closeTab(openArch.id);
+            await this.closeTab(openArch.id, true, false);
           }
           await this.openFilePath(res.restored_path, password);
           this.toast.show(
@@ -3989,13 +4028,22 @@ class SifreliApp {
       if (e.defaultPrevented || this.lockScreen?.isLocked()) return;
       const key = e.key.toLowerCase();
 
-      // Insert key toggles Insert / Overwrite mode when not inside a modal or text input
+      // Emergency Lock Editor (Ctrl+Alt+L) always works even if a modal is open
+      if (e.ctrlKey && e.altKey && !e.shiftKey && key === "l") {
+        e.preventDefault();
+        void this.lockEditor();
+        return;
+      }
+
+      // Never let global editor/window shortcuts fire behind an open modal dialog
+      if (document.querySelector(".modal-backdrop")) {
+        return;
+      }
+
+      // Insert key toggles Insert / Overwrite mode when not inside a text input
       if (e.key === "Insert" && !e.ctrlKey && !e.shiftKey && !e.altKey) {
         const target = e.target as HTMLElement | null;
-        if (
-          !document.querySelector(".modal-backdrop") &&
-          !target?.closest("input, textarea, select")
-        ) {
+        if (!target?.closest("input, textarea, select")) {
           e.preventDefault();
           this.editor.toggleOverwriteMode();
         }

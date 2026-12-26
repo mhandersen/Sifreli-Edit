@@ -62,6 +62,8 @@ export async function showAboutDialog(): Promise<void> {
     };
 
     const onKey = (e: KeyboardEvent) => {
+      const backdrops = document.querySelectorAll(".modal-backdrop");
+      if (backdrops[backdrops.length - 1] !== backdrop) return;
       if (e.key === "Escape" || e.key === "Enter") {
         e.preventDefault();
         finish();

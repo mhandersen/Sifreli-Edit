@@ -128,6 +128,12 @@ export type TextEncoding =
   | "utf16be"
   | "windows-1252";
 
+export interface FileStamp {
+  mtime_secs: number;
+  mtime_nanos: number;
+  size: number;
+}
+
 export type OpenFileResponse =
   | {
       status: "ok";
@@ -136,6 +142,9 @@ export type OpenFileResponse =
       is_encrypted: boolean;
       used_master: boolean;
       mtime: number;
+      mtime_nanos?: number;
+      file_size?: number;
+      disk_readonly?: boolean;
       metadata: FileMetadata;
       encoding?: TextEncoding;
     }
@@ -146,6 +155,8 @@ export type OpenFileResponse =
 
 export interface SaveFileResponse {
   mtime: number;
+  mtime_nanos?: number;
+  file_size?: number;
   backup_error: string | null;
   encoding?: TextEncoding;
 }
@@ -159,6 +170,8 @@ export interface TabDoc {
   isModified: boolean;
   editVersion?: number;
   mtime: number;
+  mtimeNanos?: number;
+  fileSize?: number;
   fontZoom: number;
   wordWrap: boolean;
   readOnly: boolean;

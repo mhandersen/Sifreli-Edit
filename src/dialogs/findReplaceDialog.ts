@@ -290,7 +290,12 @@ function showConfirmYesNo(title: string, message: string): Promise<boolean> {
       resolve(val);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") finish(false);
+      const backdrops = document.querySelectorAll(".modal-backdrop");
+      if (backdrops[backdrops.length - 1] !== backdrop) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        finish(false);
+      }
     };
     document.addEventListener("keydown", onKey);
     dlg.querySelector(".yn-x")!.addEventListener("click", () => finish(false));

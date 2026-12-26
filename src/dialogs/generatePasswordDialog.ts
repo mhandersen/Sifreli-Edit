@@ -408,6 +408,8 @@ export function showGeneratePasswordDialog(): Promise<string | null> {
     };
 
     const onKey = (e: KeyboardEvent) => {
+      const backdrops = document.querySelectorAll(".modal-backdrop");
+      if (backdrops[backdrops.length - 1] !== backdrop) return;
       if (e.key === "Escape") {
         e.preventDefault();
         finish(null);

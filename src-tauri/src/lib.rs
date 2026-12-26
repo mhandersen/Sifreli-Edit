@@ -4,20 +4,21 @@ pub mod search;
 pub mod settings;
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
-use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
 use zeroize::Zeroizing;
 
 use crate::crypto::{FileMetadata, MasterVerifier, CIPHER_NAME, KDF_NAME};
 use crate::file_ops::{
-    ArchiveFileResponse, ArchivedFileEntry, BackupOptions, OpenFileResponse, SaveFileResponse,
-    UnarchiveFileResponse,
+    ArchiveFileResponse, ArchivedFileEntry, BackupOptions, FileStamp, OpenFileResponse,
+    SaveFileResponse, UnarchiveFileResponse,
 };
 use crate::search::FolderSearchResult;
 use crate::settings::AppSettings;
@@ -45,6 +46,51 @@ fn with_sifr_ext(path_str: &str) -> String {
     format!("{trimmed}.sifr")
 }
 
+/// Safely resolves a CLI file argument (including relative paths like `notes.sifr` or
+/// `.\runbook.txt`) to an absolute local disk path while strictly blocking flags, UNC,
+/// device namespaces, symlinks, and `settings.json`.
+pub(crate) fn resolve_cli_file_arg(arg: &str) -> Option<String> {
+    let trimmed = arg.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.starts_with("\\\\")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("\\/")
+        || trimmed.starts_with("/\\")
+        || trimmed.starts_with("\\??\\")
+    {
+        return None;
+    }
+    let raw_path = Path::new(trimmed);
+    let abs_candidate = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(raw_path)
+    };
+    let mut normalized = PathBuf::new();
+    for comp in abs_candidate.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return None;
+                }
+            }
+            other => normalized.push(other),
+        }
+    }
+    let candidate_str = normalized.to_string_lossy().into_owned();
+    if !file_ops::is_safe_restore_path(&candidate_str) {
+        return None;
+    }
+    file_ops::reject_ancestor_symlinks(&normalized).ok()?;
+    let meta = std::fs::symlink_metadata(&normalized).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    Some(candidate_str)
+}
+
 pub struct AppState {
     /// Unlocked Master Password held strictly in Rust memory and wiped on lock.
     pub master_password: Mutex<Option<Zeroizing<String>>>,
@@ -61,7 +107,9 @@ pub struct AppState {
     /// Serializes Master Password verification calls so parallel IPC cannot bypass backoff or OOM.
     pub unlock_gate: tauri::async_runtime::Mutex<()>,
     /// Bounds concurrent Argon2id KDF derivations across file/archive/search commands to prevent OOM DoS.
-    pub kdf_gate: tauri::async_runtime::Mutex<()>,
+    pub kdf_gate: Arc<tauri::async_runtime::Mutex<()>>,
+    /// Cancellation flag for the currently running folder search (if any).
+    pub search_cancel: Mutex<Option<Arc<AtomicBool>>>,
     /// Consecutive failed unlock attempts for progressive throttling.
     pub failed_unlocks: Mutex<u32>,
     /// Earliest timestamp when the next Master Password verification may start.
@@ -74,16 +122,7 @@ impl Default for AppState {
     fn default() -> Self {
         let cli_files: Vec<String> = std::env::args()
             .skip(1)
-            .filter(|a| {
-                if !file_ops::is_safe_restore_path(a) {
-                    return false;
-                }
-                let p = Path::new(a.trim());
-                file_ops::reject_ancestor_symlinks(p).is_ok()
-                    && std::fs::symlink_metadata(p)
-                        .map(|m| !m.file_type().is_symlink() && m.is_file())
-                        .unwrap_or(false)
-            })
+            .filter_map(|a| resolve_cli_file_arg(&a))
             .collect();
         let approved_files: HashSet<String> =
             cli_files.iter().map(|p| norm_path_key(p)).collect();
@@ -95,7 +134,8 @@ impl Default for AppState {
             approved_dirs: Mutex::new(HashSet::new()),
             locked: Mutex::new(false),
             unlock_gate: tauri::async_runtime::Mutex::new(()),
-            kdf_gate: tauri::async_runtime::Mutex::new(()),
+            kdf_gate: Arc::new(tauri::async_runtime::Mutex::new(())),
+            search_cancel: Mutex::new(None),
             failed_unlocks: Mutex::new(0),
             next_unlock_at: Mutex::new(None),
             cli_files: Mutex::new(cli_files),
@@ -664,6 +704,11 @@ fn lock_app_state(state: &AppState, clear_clipboard: bool) -> Result<(), String>
     if let Ok(mut map) = state.tab_passwords.lock() {
         map.clear();
     }
+    if let Ok(mut cancel_guard) = state.search_cancel.lock() {
+        if let Some(flag) = cancel_guard.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
     if clear_clipboard {
         clear_windows_clipboard();
     }
@@ -793,7 +838,7 @@ fn cmd_lock_master(state: State<'_, AppState>) -> Result<(), String> {
 fn cmd_check_file_mtime(
     path: String,
     state: State<'_, AppState>,
-) -> Result<Option<u64>, String> {
+) -> Result<Option<FileStamp>, String> {
     ensure_unlocked(&state)?;
     if !is_file_approved(&state, &path) {
         return Err("Refusing to inspect unapproved, unsafe, or remote (UNC) path.".to_string());
@@ -802,13 +847,7 @@ fn cmd_check_file_mtime(
     if file_ops::reject_ancestor_symlinks(p).is_err() {
         return Ok(None);
     }
-    let Ok(sym) = std::fs::symlink_metadata(p) else {
-        return Ok(None);
-    };
-    if sym.file_type().is_symlink() || !sym.is_file() {
-        return Ok(None);
-    }
-    Ok(Some(file_ops::file_mtime_secs(p)))
+    Ok(file_ops::file_stamp(p))
 }
 
 #[tauri::command]
@@ -900,8 +939,9 @@ async fn cmd_pick_save_file(
     });
     let force_sifr = enforce_sifr.unwrap_or(false)
         || (!is_json_export && settings::load_settings().enforce_encryption);
+    let app_for_dialog = app.clone();
     let chosen: Option<PathBuf> = tauri::async_runtime::spawn_blocking(move || {
-        let mut builder = app.dialog().file().set_title(&title);
+        let mut builder = app_for_dialog.dialog().file().set_title(&title);
         if let Some(def) = default_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let p = Path::new(def);
             if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -932,9 +972,42 @@ async fn cmd_pick_save_file(
     let final_path = if force_sifr {
         with_sifr_ext(&raw)
     } else {
-        raw
+        raw.clone()
     };
     file_ops::validate_user_save_target(&final_path)?;
+
+    // If enforcing `.sifr` changed the chosen filename and the rewritten `.sifr` path
+    // already exists on disk, confirm overwrite so an existing encrypted file is never
+    // silently clobbered.
+    if force_sifr
+        && !file_ops::same_local_path(&raw, &final_path)
+        && Path::new(&final_path).exists()
+    {
+        let fname = Path::new(&final_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&final_path)
+            .to_string();
+        let confirmed = tauri::async_runtime::spawn_blocking(move || {
+            app.dialog()
+                .message(format!(
+                    "Because encryption is enforced, this file will be saved as '{fname}', which already exists.\n\nDo you want to overwrite it?"
+                ))
+                .title("Confirm Overwrite")
+                .kind(MessageDialogKind::Warning)
+                .buttons(MessageDialogButtons::OkCancelCustom(
+                    "Overwrite".to_string(),
+                    "Cancel".to_string(),
+                ))
+                .blocking_show()
+        })
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?;
+        if !confirmed {
+            return Ok(None);
+        }
+    }
+
     approve_file_path(&state, &final_path);
     Ok(Some(final_path))
 }
@@ -947,8 +1020,9 @@ async fn cmd_pick_folder(
     state: State<'_, AppState>,
 ) -> Result<Option<String>, String> {
     ensure_unlocked(&state)?;
+    let app_for_dialog = app.clone();
     let chosen: Option<PathBuf> = tauri::async_runtime::spawn_blocking(move || {
-        let mut builder = app.dialog().file().set_title(&title);
+        let mut builder = app_for_dialog.dialog().file().set_title(&title);
         if let Some(def) = default_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let def_path = Path::new(def);
             if file_ops::is_safe_local_dir(def)
@@ -1024,6 +1098,10 @@ async fn cmd_open_file(
     .await
     .map_err(|e| format!("Task join error: {e}"))?;
 
+    // Re-check lock state AFTER async KDF/disk I/O so a mid-operation Lock (Win+L / Ctrl+Alt+L)
+    // can never leak plaintext back to the WebView or re-insert passwords into `tab_passwords`.
+    ensure_unlocked(&state)?;
+
     if let OpenFileResponse::Ok {
         path: opened_path,
         is_encrypted,
@@ -1042,8 +1120,11 @@ async fn cmd_open_file(
                 explicit_for_store
             };
             if let Some(pw) = chosen {
-                if let Ok(mut map) = state.tab_passwords.lock() {
-                    map.insert(tab_id, pw);
+                let locked_now = state.locked.lock().map(|g| *g).unwrap_or(true);
+                if !locked_now {
+                    if let Ok(mut map) = state.tab_passwords.lock() {
+                        map.insert(tab_id, pw);
+                    }
                 }
             }
         }
@@ -1156,13 +1237,16 @@ async fn cmd_save_file(
     if let Ok(mut open_map) = state.open_tab_paths.lock() {
         open_map.insert(tab_id.clone(), saved_path);
     }
-    if let Ok(mut map) = state.tab_passwords.lock() {
-        if encrypted {
-            if let Some(pw) = pw_for_store {
-                map.insert(tab_id, pw);
+    let locked_now = state.locked.lock().map(|g| *g).unwrap_or(true);
+    if !locked_now {
+        if let Ok(mut map) = state.tab_passwords.lock() {
+            if encrypted {
+                if let Some(pw) = pw_for_store {
+                    map.insert(tab_id, pw);
+                }
+            } else {
+                map.remove(&tab_id);
             }
-        } else {
-            map.remove(&tab_id);
         }
     }
 
@@ -1362,6 +1446,16 @@ async fn cmd_unarchive_file(
 }
 
 #[tauri::command]
+fn cmd_cancel_search_folder(state: State<'_, AppState>) -> Result<(), String> {
+    if let Ok(mut guard) = state.search_cancel.lock() {
+        if let Some(flag) = guard.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
 async fn cmd_search_folder(
     folder: String,
     query: String,
@@ -1377,7 +1471,6 @@ async fn cmd_search_folder(
                 .to_string(),
         );
     }
-    let _kdf_guard = state.kdf_gate.lock().await;
     let mpw = state
         .master_password
         .lock()
@@ -1385,19 +1478,45 @@ async fn cmd_search_folder(
         .clone();
     let search_meta = include_metadata.unwrap_or(true);
 
+    // Cancel any previous folder search and register a fresh cancellation token
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut guard = state
+            .search_cancel
+            .lock()
+            .map_err(|_| "State lock poisoned".to_string())?;
+        if let Some(prev) = guard.replace(Arc::clone(&cancel_flag)) {
+            prev.store(true, Ordering::Relaxed);
+        }
+    }
+    let cancel_for_worker = Arc::clone(&cancel_flag);
+    let kdf_gate = Arc::clone(&state.kdf_gate);
+
     let res = tauri::async_runtime::spawn_blocking(move || {
-        search::search_folder_blocking(
+        search::search_folder_with_controls(
             &folder,
             &query,
             case_sensitive,
             whole_word,
             search_meta,
             mpw.as_deref().map(|s| s.as_str()),
+            Some(&cancel_for_worker),
+            Some(&kdf_gate),
         )
     })
     .await
     .map_err(|e| format!("Task join error: {e}"))??;
 
+    if let Ok(mut guard) = state.search_cancel.lock() {
+        if guard
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &cancel_flag))
+        {
+            *guard = None;
+        }
+    }
+
+    ensure_unlocked(&state)?;
     for hit in &res.hits {
         approve_file_path(&state, &hit.path);
     }
@@ -1620,6 +1739,7 @@ pub fn run() {
             cmd_list_archived_files,
             cmd_unarchive_file,
             cmd_search_folder,
+            cmd_cancel_search_folder,
             cmd_copy_sensitive_text,
             cmd_open_help_link,
             cmd_format_now,
@@ -1628,4 +1748,27 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Sifreli Edit");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_cli_file_arg_handles_relative_paths_and_blocks_unsafe() {
+        assert!(resolve_cli_file_arg("--flag").is_none());
+        assert!(resolve_cli_file_arg(r"\\server\share\secret.sifr").is_none());
+        assert!(resolve_cli_file_arg(r"\\?\C:\Windows\win.ini").is_none());
+
+        // Relative path to Cargo.toml inside CWD (src-tauri or workspace root)
+        let cwd = std::env::current_dir().unwrap();
+        let rel = if cwd.join("Cargo.toml").is_file() {
+            r".\Cargo.toml"
+        } else {
+            r".\package.json"
+        };
+        let resolved = resolve_cli_file_arg(rel).expect("relative CLI file should resolve");
+        assert!(Path::new(&resolved).is_absolute());
+        assert!(Path::new(&resolved).is_file());
+    }
 }

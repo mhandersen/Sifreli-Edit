@@ -38,6 +38,8 @@ export function showUnsavedDialog(fileName: string): Promise<UnsavedChoice> {
     };
 
     const onKey = (e: KeyboardEvent) => {
+      const backdrops = document.querySelectorAll(".modal-backdrop");
+      if (backdrops[backdrops.length - 1] !== backdrop) return;
       if (e.key === "Escape") {
         e.preventDefault();
         done("cancel");
@@ -88,6 +90,8 @@ export function showMessageDialog(title: string, message: string): Promise<void>
       resolve();
     };
     const onKey = (e: KeyboardEvent) => {
+      const backdrops = document.querySelectorAll(".modal-backdrop");
+      if (backdrops[backdrops.length - 1] !== backdrop) return;
       if (e.key === "Escape" || e.key === "Enter") {
         e.preventDefault();
         done();
@@ -145,6 +149,8 @@ export function showConfirmDialog(
       resolve(ok);
     };
     const onKey = (e: KeyboardEvent) => {
+      const backdrops = document.querySelectorAll(".modal-backdrop");
+      if (backdrops[backdrops.length - 1] !== backdrop) return;
       if (e.key === "Escape") {
         e.preventDefault();
         done(false);
@@ -217,6 +223,8 @@ export function showExternalChangeDialog(
       resolve(choice);
     };
     const onKey = (e: KeyboardEvent) => {
+      const backdrops = document.querySelectorAll(".modal-backdrop");
+      if (backdrops[backdrops.length - 1] !== backdrop) return;
       if (e.key === "Escape") {
         e.preventDefault();
         done("cancel");

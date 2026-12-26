@@ -27,6 +27,7 @@ interface FolderSearchResult {
   matched_files: number;
   skipped_locked: number;
   truncated: boolean;
+  cancelled?: boolean;
 }
 
 const MAX_DISPLAY_HITS = 2000;
@@ -63,9 +64,11 @@ export class FindInFilesPanel {
   private readonly summaryEl: HTMLDivElement;
   private readonly listEl: HTMLDivElement;
   private readonly searchBtn: HTMLButtonElement;
+  private readonly cancelBtn: HTMLButtonElement;
   private readonly callbacks: FindInFilesCallbacks;
   private entries: ResultEntry[] = [];
   private selectedIdx = -1;
+  private searching = false;
 
   constructor(callbacks: FindInFilesCallbacks) {
     this.callbacks = callbacks;
@@ -104,6 +107,7 @@ export class FindInFilesPanel {
           <label class="cb-label"><input type="checkbox" class="fif-word" /> Whole word</label>
           <label class="cb-label"><input type="checkbox" class="fif-meta" checked /> Include File Info</label>
           <div style="flex:1"></div>
+          <button type="button" class="btn fif-cancel hidden">Cancel</button>
           <button type="button" class="btn primary fif-search">Search</button>
         </div>
         <div class="muted-line fif-summary"></div>
@@ -126,6 +130,7 @@ export class FindInFilesPanel {
     this.summaryEl = this.root.querySelector(".fif-summary") as HTMLDivElement;
     this.listEl = this.root.querySelector(".fif-results") as HTMLDivElement;
     this.searchBtn = this.root.querySelector(".fif-search") as HTMLButtonElement;
+    this.cancelBtn = this.root.querySelector(".fif-cancel") as HTMLButtonElement;
 
     makeDraggable(
       this.root,
@@ -152,6 +157,7 @@ export class FindInFilesPanel {
     });
 
     this.searchBtn.addEventListener("click", () => void this.runSearch());
+    this.cancelBtn.addEventListener("click", () => void this.cancelFolderSearch());
     this.root.querySelector(".floating-close")!.addEventListener("click", () => this.hide());
     this.root.querySelector(".fif-close")!.addEventListener("click", () => this.hide());
 
@@ -209,16 +215,33 @@ export class FindInFilesPanel {
   }
 
   public hide(): void {
+    if (this.searching) {
+      void this.cancelFolderSearch();
+    }
     this.root.classList.add("hidden");
   }
 
   public clearAndHide(): void {
+    if (this.searching) {
+      void this.cancelFolderSearch();
+    }
     this.entries = [];
     this.selectedIdx = -1;
     this.listEl.innerHTML = "";
     this.summaryEl.textContent = "";
     this.queryInput.value = "";
     this.root.classList.add("hidden");
+  }
+
+  private async cancelFolderSearch(): Promise<void> {
+    if (!this.searching) return;
+    this.cancelBtn.disabled = true;
+    this.summaryEl.textContent = "Cancelling search...";
+    try {
+      await invoke("cmd_cancel_search_folder");
+    } catch {
+      // ignore
+    }
   }
 
   private renderResults(): void {
@@ -317,27 +340,29 @@ export class FindInFilesPanel {
           }
         }
 
-        const hits = SifreliEditor.findLineMatchesInText(
-          t.text,
-          query,
-          caseSensitive,
-          wholeWord
-        );
-        if (hits.length > 0) {
-          fileMatches += hits.length;
+        const remaining = MAX_DISPLAY_HITS - this.entries.length;
+        const { hits, totalMatches: docTotal } =
+          SifreliEditor.countAndCollectLineMatchesInText(
+            t.text,
+            query,
+            caseSensitive,
+            wholeWord,
+            Math.max(0, remaining)
+          );
+        if (docTotal > 0) {
+          fileMatches += docTotal;
+          if (docTotal > hits.length) {
+            truncated = true;
+          }
           for (const h of hits) {
-            if (this.entries.length < MAX_DISPLAY_HITS) {
-              this.entries.push({
-                kind: "tab",
-                tabId: t.id,
-                line: h.line,
-                col: h.col,
-                length: query.length,
-                label: `${t.name}:${h.line} — ${h.preview}`,
-              });
-            } else {
-              truncated = true;
-            }
+            this.entries.push({
+              kind: "tab",
+              tabId: t.id,
+              line: h.line,
+              col: h.col,
+              length: h.length,
+              label: `${t.name}:${h.line} — ${h.preview}`,
+            });
           }
         }
 
@@ -360,7 +385,10 @@ export class FindInFilesPanel {
       return;
     }
 
+    this.searching = true;
     this.searchBtn.disabled = true;
+    this.cancelBtn.disabled = false;
+    this.cancelBtn.classList.remove("hidden");
     this.summaryEl.textContent = "Searching folder...";
     try {
       const res = await invoke<FolderSearchResult>("cmd_search_folder", {
@@ -385,6 +413,9 @@ export class FindInFilesPanel {
       let summary = res.truncated
         ? `${res.total_matches.toLocaleString()} match(es) in ${res.matched_files} file(s) — showing first ${res.hits.length.toLocaleString()}.`
         : `${res.total_matches.toLocaleString()} match(es) in ${res.matched_files} file(s).`;
+      if (res.cancelled) {
+        summary += " (Search cancelled — partial results)";
+      }
       if (res.skipped_locked > 0) {
         summary += ` (${res.skipped_locked} encrypted file(s) skipped — different or locked password)`;
       }
@@ -395,7 +426,10 @@ export class FindInFilesPanel {
       this.summaryEl.textContent = "";
       await showMessageDialog("Find in Files", String(err));
     } finally {
+      this.searching = false;
       this.searchBtn.disabled = false;
+      this.cancelBtn.classList.add("hidden");
+      this.cancelBtn.disabled = false;
     }
   }
 }

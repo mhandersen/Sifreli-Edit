@@ -202,10 +202,23 @@ export function printDocument(opts: PrintDocumentOptions): void {
     pre.className = "plain-code";
     pre.textContent = opts.text;
     doc.body.replaceChildren(pre);
+  } else if (lines.length > 5_000) {
+    // Fast single-node line-numbered rendering for very large files so printing
+    // tens/hundreds of thousands of lines never freezes WebView2 with 500k+ table nodes.
+    const digits = String(lines.length).length;
+    const numbered: string[] = new Array(lines.length);
+    for (let i = 0; i < lines.length; i++) {
+      numbered[i] = `${String(i + 1).padStart(digits, " ")} | ${lines[i]}`;
+    }
+    const pre = doc.createElement("pre");
+    pre.className = "plain-code";
+    pre.textContent = numbered.join("\n");
+    doc.body.replaceChildren(pre);
   } else {
     const table = doc.createElement("table");
     table.className = "code-table";
     const tbody = doc.createElement("tbody");
+    const frag = doc.createDocumentFragment();
     for (let i = 0; i < lines.length; i++) {
       const tr = doc.createElement("tr");
       const tdLn = doc.createElement("td");
@@ -215,22 +228,23 @@ export function printDocument(opts: PrintDocumentOptions): void {
       tdCode.className = "code";
       tdCode.textContent = lines[i].length > 0 ? lines[i] : "\u00a0";
       tr.append(tdLn, tdCode);
-      tbody.appendChild(tr);
+      frag.appendChild(tr);
     }
+    tbody.appendChild(frag);
     table.appendChild(tbody);
     doc.body.replaceChildren(table);
   }
 
   const cleanup = () => {
-    setTimeout(() => iframe.remove(), 250);
+    setTimeout(() => {
+      if (iframe.isConnected) iframe.remove();
+    }, 250);
   };
   win.onafterprint = cleanup;
-  // Fallback cleanup so hidden plaintext print DOM never lingers indefinitely
-  setTimeout(() => {
-    if (iframe.isConnected) iframe.remove();
-  }, 60_000);
+  // Note: lockEditor() also immediately removes #sifreliPrintFrame when locking.
 
   setTimeout(() => {
+    if (!iframe.isConnected) return;
     win.focus();
     win.print();
   }, 60);

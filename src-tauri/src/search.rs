@@ -1,6 +1,7 @@
 //! Folder-wide search across plaintext `.txt` and Master-Password `.sifr` files.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 use walkdir::WalkDir;
@@ -23,6 +24,7 @@ pub struct FolderSearchHit {
 
 const MAX_RETURNED_HITS: usize = 2_000;
 const MAX_SEARCH_FILE_BYTES: u64 = 25 * 1024 * 1024; // 25 MiB cap per file during folder search
+const MAX_PREVIEW_CHARS: usize = 240;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FolderSearchResult {
@@ -31,10 +33,58 @@ pub struct FolderSearchResult {
     pub matched_files: usize,
     pub skipped_locked: usize,
     pub truncated: bool,
+    pub cancelled: bool,
 }
 
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+/// Builds a bounded preview snippet (~240 chars) centered around `[match_byte_start..match_byte_end]`
+/// so long single-line files never allocate megabytes of duplicated line strings per hit.
+fn build_preview_snippet(line: &str, match_byte_start: usize, match_byte_end: usize) -> String {
+    let trimmed = line.trim();
+    if trimmed.len() <= MAX_PREVIEW_CHARS {
+        return trimmed.to_string();
+    }
+    let start_clamped = match_byte_start.min(line.len());
+    let end_clamped = match_byte_end.clamp(start_clamped, line.len());
+
+    // Walk back up to ~80 chars before the match
+    let mut win_start = start_clamped;
+    let mut back_chars = 0usize;
+    for (idx, _) in line[..start_clamped].char_indices().rev() {
+        win_start = idx;
+        back_chars += 1;
+        if back_chars >= 80 {
+            break;
+        }
+    }
+
+    // Walk forward up to MAX_PREVIEW_CHARS from win_start (always covering the match start)
+    let mut win_end = win_start;
+    let mut count = 0usize;
+    for (rel_idx, ch) in line[win_start..].char_indices() {
+        win_end = win_start + rel_idx + ch.len_utf8();
+        count += 1;
+        if count >= MAX_PREVIEW_CHARS && win_end >= end_clamped {
+            break;
+        }
+        if count >= MAX_PREVIEW_CHARS + 40 {
+            break;
+        }
+    }
+
+    let snippet = line[win_start..win_end].trim();
+    let mut out = String::with_capacity(snippet.len() + 6);
+    if win_start > 0 {
+        out.push('…');
+    }
+    out.push_str(snippet);
+    if win_end < line.len() {
+        out.push('…');
+    }
+    out
 }
 
 fn find_line_matches(
@@ -42,6 +92,9 @@ fn find_line_matches(
     query: &str,
     case_sensitive: bool,
     whole_word: bool,
+    max_collect: usize,
+    total_count: &mut usize,
+    cancel: Option<&AtomicBool>,
 ) -> Vec<(usize, usize, usize, String)> {
     let mut matches = Vec::new();
     if query.is_empty() {
@@ -56,6 +109,9 @@ fn find_line_matches(
     let query_utf16_len = query.encode_utf16().count();
 
     for (idx, line) in text.lines().enumerate() {
+        if idx % 256 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            break;
+        }
         let line_num = idx + 1;
 
         if case_sensitive || line.is_ascii() {
@@ -99,14 +155,18 @@ fn find_line_matches(
                     }
                 }
 
-                let col_utf16 = if is_ascii {
-                    byte_pos
-                } else {
-                    last_utf16 += haystack[last_byte..byte_pos].encode_utf16().count();
-                    last_byte = byte_pos;
-                    last_utf16
-                };
-                matches.push((line_num, col_utf16, query_utf16_len, line.trim().to_string()));
+                *total_count += 1;
+                if matches.len() < max_collect {
+                    let col_utf16 = if is_ascii {
+                        byte_pos
+                    } else {
+                        last_utf16 += haystack[last_byte..byte_pos].encode_utf16().count();
+                        last_byte = byte_pos;
+                        last_utf16
+                    };
+                    let preview = build_preview_snippet(line, byte_pos, byte_end);
+                    matches.push((line_num, col_utf16, query_utf16_len, preview));
+                }
                 search_from = byte_end.max(byte_pos + 1);
             }
             continue;
@@ -141,10 +201,10 @@ fn find_line_matches(
             };
             let byte_pos = search_from + rel_pos;
             let byte_end = byte_pos + needle.len();
+            let orig_start = orig_byte_map[byte_pos];
+            let orig_end = orig_byte_map[byte_end];
 
             if whole_word {
-                let orig_start = orig_byte_map[byte_pos];
-                let orig_end = orig_byte_map[byte_end];
                 let before_ok = line[..orig_start]
                     .chars()
                     .next_back()
@@ -166,11 +226,15 @@ fn find_line_matches(
                 }
             }
 
-            let col_utf16 = orig_utf16_map[byte_pos];
-            let match_utf16_len = orig_utf16_map[byte_end]
-                .saturating_sub(col_utf16)
-                .max(1);
-            matches.push((line_num, col_utf16, match_utf16_len, line.trim().to_string()));
+            *total_count += 1;
+            if matches.len() < max_collect {
+                let col_utf16 = orig_utf16_map[byte_pos];
+                let match_utf16_len = orig_utf16_map[byte_end]
+                    .saturating_sub(col_utf16)
+                    .max(1);
+                let preview = build_preview_snippet(line, orig_start, orig_end);
+                matches.push((line_num, col_utf16, match_utf16_len, preview));
+            }
             search_from = byte_end.max(byte_pos + 1);
         }
     }
@@ -185,6 +249,29 @@ pub fn search_folder_blocking(
     whole_word: bool,
     include_metadata: bool,
     master_password: Option<&str>,
+) -> Result<FolderSearchResult, String> {
+    search_folder_with_controls(
+        folder,
+        query,
+        case_sensitive,
+        whole_word,
+        include_metadata,
+        master_password,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn search_folder_with_controls(
+    folder: &str,
+    query: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+    include_metadata: bool,
+    master_password: Option<&str>,
+    cancel: Option<&AtomicBool>,
+    kdf_gate: Option<&tauri::async_runtime::Mutex<()>>,
 ) -> Result<FolderSearchResult, String> {
     if !crate::file_ops::is_safe_local_dir(folder) {
         return Err("Search folder must be a valid local directory (UNC/remote paths are blocked).".to_string());
@@ -202,6 +289,7 @@ pub fn search_folder_blocking(
             matched_files: 0,
             skipped_locked: 0,
             truncated: false,
+            cancelled: false,
         });
     }
 
@@ -210,12 +298,17 @@ pub fn search_folder_blocking(
     let mut matched_files = 0usize;
     let mut skipped_locked = 0usize;
     let mut truncated = false;
+    let mut cancelled = false;
 
     for entry in WalkDir::new(root)
         .sort_by_file_name()
         .into_iter()
         .filter_map(|e| e.ok())
     {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            cancelled = true;
+            break;
+        }
         if !entry.file_type().is_file() {
             continue;
         }
@@ -244,7 +337,17 @@ pub fn search_folder_blocking(
         let (text, metadata): (Zeroizing<String>, FileMetadata) =
             if ext == "sifr" || crypto::is_sifr_payload(&raw) {
                 if let Some(mpw) = master_password {
-                    match crypto::decrypt_file(&raw, mpw) {
+                    // Acquire kdf_gate per .sifr file (not for the whole walk) so Ctrl+S / Ctrl+O
+                    // can run between files without waiting for an entire folder search to finish.
+                    let decrypted = {
+                        let _guard = kdf_gate.map(|g| g.blocking_lock());
+                        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                            cancelled = true;
+                            break;
+                        }
+                        crypto::decrypt_file(&raw, mpw)
+                    };
+                    match decrypted {
                         Ok(pair) => pair,
                         Err(_) => {
                             skipped_locked += 1;
@@ -279,16 +382,19 @@ pub fn search_folder_blocking(
                 if value.trim().is_empty() {
                     continue;
                 }
-                if !find_line_matches(value, query, case_sensitive, whole_word).is_empty() {
+                let mut m_count = 0usize;
+                let _ = find_line_matches(value, query, case_sensitive, whole_word, 1, &mut m_count, cancel);
+                if m_count > 0 {
                     file_hit_count += 1;
                     if hits.len() < MAX_RETURNED_HITS {
+                        let flat = value.replace('\n', " ");
                         hits.push(FolderSearchHit {
                             path: path_str.clone(),
                             file_name: file_name.clone(),
                             line: 1,
                             col: 0,
                             length: 0,
-                            preview: value.replace('\n', " ").trim().to_string(),
+                            preview: build_preview_snippet(&flat, 0, 0),
                             match_source: Some(label.to_string()),
                         });
                     } else {
@@ -298,27 +404,42 @@ pub fn search_folder_blocking(
             }
         }
 
-        let line_hits = find_line_matches(&text, query, case_sensitive, whole_word);
-        file_hit_count += line_hits.len();
+        let remaining = MAX_RETURNED_HITS.saturating_sub(hits.len());
+        let mut line_total = 0usize;
+        let line_hits = find_line_matches(
+            &text,
+            query,
+            case_sensitive,
+            whole_word,
+            remaining,
+            &mut line_total,
+            cancel,
+        );
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            cancelled = true;
+        }
+        file_hit_count += line_total;
+        if line_total > line_hits.len() {
+            truncated = true;
+        }
         for (line, col, length, preview) in line_hits {
-            if hits.len() < MAX_RETURNED_HITS {
-                hits.push(FolderSearchHit {
-                    path: path_str.clone(),
-                    file_name: file_name.clone(),
-                    line,
-                    col,
-                    length,
-                    preview,
-                    match_source: None,
-                });
-            } else {
-                truncated = true;
-            }
+            hits.push(FolderSearchHit {
+                path: path_str.clone(),
+                file_name: file_name.clone(),
+                line,
+                col,
+                length,
+                preview,
+                match_source: None,
+            });
         }
 
         if file_hit_count > 0 {
             matched_files += 1;
             total_matches += file_hit_count;
+        }
+        if cancelled {
+            break;
         }
     }
 
@@ -328,6 +449,7 @@ pub fn search_folder_blocking(
         matched_files,
         skipped_locked,
         truncated,
+        cancelled,
     })
 }
 
@@ -487,6 +609,57 @@ mod tests {
         .unwrap();
         assert_eq!(res_cafe.matched_files, 1);
         assert_eq!(res_cafe.hits[0].file_name, "cp1252.txt");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_folder_bounds_long_line_previews_and_supports_cancel() {
+        let dir = env::temp_dir().join("sifreli_tauri_search_longline_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let long_line = "foo bar baz ".repeat(41_667); // 500,004 chars, 41,667 matches on 1 line
+        let path = dir.join("minified.txt");
+        fs::write(&path, &long_line).unwrap();
+
+        let res = search_folder_blocking(
+            dir.to_str().unwrap(),
+            "foo",
+            false,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res.hits.len(), MAX_RETURNED_HITS);
+        assert!(res.truncated);
+        assert!(!res.cancelled);
+        assert_eq!(res.total_matches, 41_667);
+        let total_preview_bytes: usize = res.hits.iter().map(|h| h.preview.len()).sum();
+        assert!(
+            total_preview_bytes < 1024 * 1024,
+            "preview payload must stay bounded (<1 MiB), got {total_preview_bytes} bytes"
+        );
+        for h in &res.hits {
+            assert!(h.preview.chars().count() <= MAX_PREVIEW_CHARS + 50);
+        }
+
+        // Pre-set cancellation flag returns immediately with cancelled=true
+        let cancel = AtomicBool::new(true);
+        let c_res = search_folder_with_controls(
+            dir.to_str().unwrap(),
+            "foo",
+            false,
+            false,
+            false,
+            None,
+            Some(&cancel),
+            None,
+        )
+        .unwrap();
+        assert!(c_res.cancelled);
+        assert!(c_res.hits.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

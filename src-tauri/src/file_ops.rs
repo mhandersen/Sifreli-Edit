@@ -562,9 +562,18 @@ pub struct BackupOptions {
     pub suffix: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileStamp {
+    pub mtime_secs: u64,
+    pub mtime_nanos: u32,
+    pub size: u64,
+}
+
 #[derive(Debug, Serialize)]
 pub struct SaveFileResponse {
     pub mtime: u64,
+    pub mtime_nanos: u32,
+    pub file_size: u64,
     pub backup_error: Option<String>,
     pub encoding: String,
 }
@@ -628,6 +637,9 @@ pub enum OpenFileResponse {
         is_encrypted: bool,
         used_master: bool,
         mtime: u64,
+        mtime_nanos: u32,
+        file_size: u64,
+        disk_readonly: bool,
         metadata: FileMetadata,
         encoding: String,
     },
@@ -667,6 +679,12 @@ fn atomic_write_impl(path: &Path, bytes: &[u8], allow_settings_file: bool) -> Re
                 path.display()
             ));
         }
+        if meta.permissions().readonly() {
+            return Err(format!(
+                "Cannot save '{}' because the file is marked Read-Only on disk. Clear the Read-Only attribute in Windows Properties or use Save As...",
+                path.display()
+            ));
+        }
     }
 
     let parent = path
@@ -700,7 +718,28 @@ fn atomic_write_impl(path: &Path, bytes: &[u8], allow_settings_file: bool) -> Re
         return Err(e.to_string());
     }
 
-    if let Err(e) = fs::rename(&tmp_path, path) {
+    let mut last_err = None;
+    let backoff_ms = [25u64, 50, 100, 150];
+    for attempt in 0..=backoff_ms.len() {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(e) => {
+                let retryable = e.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(e.raw_os_error(), Some(5) | Some(32));
+                if retryable && attempt < backoff_ms.len() {
+                    std::thread::sleep(std::time::Duration::from_millis(backoff_ms[attempt]));
+                    last_err = Some(e);
+                    continue;
+                }
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    if let Some(e) = last_err {
         let _ = fs::remove_file(&tmp_path);
         return Err(e.to_string());
     }
@@ -708,13 +747,25 @@ fn atomic_write_impl(path: &Path, bytes: &[u8], allow_settings_file: bool) -> Re
     Ok(())
 }
 
-pub fn file_mtime_secs(path: &Path) -> u64 {
-    fs::symlink_metadata(path)
-        .and_then(|m| m.modified())
+pub fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let dur = meta
+        .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .unwrap_or_default();
+    Some(FileStamp {
+        mtime_secs: dur.as_secs(),
+        mtime_nanos: dur.subsec_nanos(),
+        size: meta.len(),
+    })
+}
+
+pub fn file_mtime_secs(path: &Path) -> u64 {
+    file_stamp(path).map(|s| s.mtime_secs).unwrap_or(0)
 }
 
 pub fn open_file_blocking(
@@ -748,7 +799,13 @@ pub fn open_file_blocking(
             }
         }
     };
-    let mtime = file_mtime_secs(path);
+    let stamp = file_stamp(path).unwrap_or_default();
+    let mtime = stamp.mtime_secs;
+    let mtime_nanos = stamp.mtime_nanos;
+    let file_size = stamp.size;
+    let disk_readonly = fs::symlink_metadata(path)
+        .map(|m| m.permissions().readonly())
+        .unwrap_or(false);
 
     let is_sifr = ext_is_sifr || crypto::is_sifr_payload(&raw);
 
@@ -769,6 +826,9 @@ pub fn open_file_blocking(
             is_encrypted: false,
             used_master: false,
             mtime,
+            mtime_nanos,
+            file_size,
+            disk_readonly,
             metadata: FileMetadata::default(),
             encoding: encoding.to_string(),
         };
@@ -793,6 +853,9 @@ pub fn open_file_blocking(
                     is_encrypted: true,
                     used_master: false,
                     mtime,
+                    mtime_nanos,
+                    file_size,
+                    disk_readonly,
                     metadata,
                     encoding: ENCODING_UTF8.to_string(),
                 }
@@ -828,6 +891,9 @@ pub fn open_file_blocking(
                     is_encrypted: true,
                     used_master: true,
                     mtime,
+                    mtime_nanos,
+                    file_size,
+                    disk_readonly,
                     metadata,
                     encoding: ENCODING_UTF8.to_string(),
                 }
@@ -972,7 +1038,7 @@ pub fn save_file_blocking_with_encoding(
         (plain_bytes, enc_name)
     };
     atomic_write(path, &bytes)?;
-    let mtime = file_mtime_secs(path);
+    let stamp = file_stamp(path).unwrap_or_default();
 
     let mut backup_error = None;
     if let Some(bk) = backup {
@@ -988,7 +1054,9 @@ pub fn save_file_blocking_with_encoding(
     }
 
     Ok(SaveFileResponse {
-        mtime,
+        mtime: stamp.mtime_secs,
+        mtime_nanos: stamp.mtime_nanos,
+        file_size: stamp.size,
         backup_error,
         encoding: final_encoding.to_string(),
     })
@@ -2049,6 +2117,41 @@ mod tests {
             other => panic!("Expected Ok for Windows-1252, got {other:?}"),
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_stamp_detects_same_second_edits_and_readonly_reports_clear_error() {
+        let dir = env::temp_dir().join("sifreli_tauri_stamp_ro_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let p = dir.join("doc.txt");
+        save_file_blocking(p.to_str().unwrap(), "v1", false, None, None, None, None).unwrap();
+        let s1 = file_stamp(&p).expect("stamp v1");
+        fs::write(&p, "version two with different size").unwrap();
+        let s2 = file_stamp(&p).expect("stamp v2");
+        assert_ne!(s1, s2, "same-second external edit must change FileStamp");
+
+        let mut perms = fs::metadata(&p).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&p, perms).unwrap();
+
+        match open_file_blocking(p.to_str().unwrap(), None, None) {
+            OpenFileResponse::Ok { disk_readonly, .. } => assert!(disk_readonly),
+            other => panic!("Expected Ok with disk_readonly=true, got {other:?}"),
+        }
+
+        let err = save_file_blocking(p.to_str().unwrap(), "v3", false, None, None, None, None)
+            .expect_err("read-only save must fail");
+        assert!(
+            err.contains("Read-Only"),
+            "expected clear Read-Only error message, got: {err}"
+        );
+
+        let mut perms2 = fs::metadata(&p).unwrap().permissions();
+        perms2.set_readonly(false);
+        let _ = fs::set_permissions(&p, perms2);
         let _ = fs::remove_dir_all(&dir);
     }
 }
