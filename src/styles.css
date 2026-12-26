@@ -223,6 +223,7 @@ body,
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  max-width: 240px;
   padding: 6px 10px 6px 12px;
   background: var(--surface-alt);
   color: var(--text-muted);
@@ -232,6 +233,13 @@ body,
   font-size: 9pt;
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.tab-btn > .tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
 
 .tab-btn:hover:not(.active) {
@@ -939,7 +947,7 @@ input[type="password"]:focus {
   height: 9px;
   border-radius: 50%;
   background: var(--marker-color, #22c55e);
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.25);
+  box-shadow: 0 0 0 2px var(--marker-bg, rgba(0, 0, 0, 0.25));
 }
 
 .modal-dialog {

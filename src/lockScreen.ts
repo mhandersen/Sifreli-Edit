@@ -13,6 +13,7 @@ export class LockScreen {
   private readonly unlockBtn: HTMLButtonElement;
   private readonly toggleBtn: HTMLButtonElement;
   private active = false;
+  private unlocking = false;
   private rainEnabled = true;
   private rafId: number | null = null;
   private drops: number[] = [];
@@ -76,7 +77,9 @@ export class LockScreen {
       e.stopPropagation();
       if (e.key === "Enter") {
         e.preventDefault();
-        void this.tryUnlock();
+        if (!this.unlocking) {
+          void this.tryUnlock();
+        }
       }
     });
 
@@ -131,14 +134,16 @@ export class LockScreen {
   }
 
   private async tryUnlock(): Promise<void> {
-    if (!this.verifier) return;
+    if (!this.verifier || this.unlocking) return;
     const pw = this.pwInput.value;
     if (!pw) {
       this.errorEl.textContent = "Please enter your Master Password.";
       return;
     }
+    this.unlocking = true;
     this.unlockBtn.disabled = true;
-    this.pwInput.focus();
+    this.unlockBtn.textContent = "Unlocking...";
+    this.pwInput.disabled = true;
     this.errorEl.textContent = "";
     try {
       const ok = await invoke<boolean>("cmd_unlock_master", {
@@ -149,13 +154,18 @@ export class LockScreen {
         this.unlock();
       } else {
         this.errorEl.textContent = "Incorrect Master Password.";
-        this.pwInput.select();
-        this.pwInput.focus();
       }
     } catch (err) {
       this.errorEl.textContent = String(err);
     } finally {
+      this.unlocking = false;
       this.unlockBtn.disabled = false;
+      this.unlockBtn.textContent = "Unlock";
+      this.pwInput.disabled = false;
+      if (this.active) {
+        this.pwInput.select();
+        this.pwInput.focus();
+      }
     }
   }
 

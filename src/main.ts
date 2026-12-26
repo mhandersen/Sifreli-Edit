@@ -240,6 +240,19 @@ class SifreliApp {
       this.editor.focus();
     });
 
+    // Enable horizontal scrolling on the tab bar with vertical mouse wheel
+    this.tabbarEl.addEventListener(
+      "wheel",
+      (e) => {
+        if (this.tabbarEl.scrollWidth <= this.tabbarEl.clientWidth) return;
+        if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+          e.preventDefault();
+          this.tabbarEl.scrollLeft += e.deltaY;
+        }
+      },
+      { passive: false }
+    );
+
     this.primaryEditor.setBlockCursor(Boolean(this.settings.block_cursor));
     this.secondaryEditor.setBlockCursor(Boolean(this.settings.block_cursor));
 
@@ -577,6 +590,16 @@ class SifreliApp {
     return tab.editorState.doc.toString();
   }
 
+  private getTabLength(tab: TabDoc): number {
+    if (tab.id === this.activeTabId) {
+      return this.primaryEditor.getState().doc.length;
+    }
+    if (this.splitActive && tab.id === this.rightTabId) {
+      return this.secondaryEditor.getState().doc.length;
+    }
+    return tab.editorState.doc.length;
+  }
+
   private editorForTab(tabId: string): SifreliEditor | null {
     if (tabId === this.activeTabId) return this.primaryEditor;
     if (this.splitActive && tabId === this.rightTabId) return this.secondaryEditor;
@@ -719,6 +742,7 @@ class SifreliApp {
     this.applyEditorFont();
     this.restoreTabScroll(rTab, this.secondaryEditor);
     this.renderTabs();
+    this.scrollActiveTabIntoView();
     this.renderRightPaneHeader();
     this.setFocusedPane("right");
     this.secondaryEditor.focus();
@@ -751,6 +775,7 @@ class SifreliApp {
     this.restoreTabScroll(oldRight, this.primaryEditor);
     this.restoreTabScroll(oldLeft, this.secondaryEditor);
     this.renderTabs();
+    this.scrollActiveTabIntoView();
     this.renderRightPaneHeader();
     this.updateWindowTitle();
     this.updateStatusBar();
@@ -876,6 +901,7 @@ class SifreliApp {
     );
     this.suppressingDirty = false;
     this.renderTabs();
+    this.scrollActiveTabIntoView();
     this.renderRightPaneHeader();
     this.applyEditorFont();
     this.restoreTabScroll(tab, this.primaryEditor);
@@ -904,7 +930,13 @@ class SifreliApp {
     }
   }
 
+  private scrollActiveTabIntoView(): void {
+    const activeEl = this.tabbarEl.querySelector<HTMLElement>(".tab-btn.active");
+    activeEl?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+
   private renderTabs(): void {
+    const prevScrollLeft = this.tabbarEl.scrollLeft;
     this.tabbarEl.innerHTML = "";
     for (const tab of this.tabs) {
       const isArch = this.isArchivedTab(tab);
@@ -938,6 +970,7 @@ class SifreliApp {
             : "⚠ "
           : "";
       const label = document.createElement("span");
+      label.className = "tab-label";
       label.textContent = `${prefix}${badge}${this.tabName(tab)}`;
 
       btn.appendChild(label);
@@ -982,6 +1015,7 @@ class SifreliApp {
       });
       this.tabbarEl.appendChild(btn);
     }
+    this.tabbarEl.scrollLeft = prevScrollLeft;
   }
 
   private startTabDrag(
@@ -1374,6 +1408,7 @@ class SifreliApp {
     tab.editVersion = (tab.editVersion ?? 0) + 1;
     tab.isModified = true;
     this.renderTabs();
+    this.scrollActiveTabIntoView();
     this.renderRightPaneHeader();
     this.updateWindowTitle();
     this.updateStatusBar();
@@ -1685,6 +1720,7 @@ class SifreliApp {
     }
     this.deletedNotifiedPaths.delete(resp.path.toLowerCase());
     this.renderTabs();
+    this.scrollActiveTabIntoView();
     this.renderRightPaneHeader();
     this.updateWindowTitle();
     this.updateStatusBar();
@@ -1928,9 +1964,8 @@ class SifreliApp {
     let skipped = 0;
     for (const tab of [...this.tabs]) {
       if (!tab.isModified) continue;
-      if (!tab.filePath && !this.autoMasterActive()) {
-        skipped++;
-        continue;
+      if (!tab.filePath) {
+        this.activateTab(tab.id);
       }
       const ok = await this.saveTab(tab, false);
       if (ok) saved++;
@@ -1938,17 +1973,17 @@ class SifreliApp {
     }
     if (saved > 0 && skipped > 0) {
       this.toast.show(
-        `Saved ${saved} file(s) (${skipped} skipped — use Save As... to set a password).`,
+        `Saved ${saved} file(s) (${skipped} skipped).`,
         "info",
-        4200
+        3800
       );
     } else if (saved > 0) {
       this.toast.show(`Saved ${saved} file(s).`, "success");
     } else if (skipped > 0) {
       this.toast.show(
-        `No files saved (${skipped} new file(s) require Save As...).`,
+        `No files saved (${skipped} skipped).`,
         "warning",
-        4200
+        3800
       );
     } else {
       this.toast.show("All open files are already saved.", "info", 2400);
@@ -2033,6 +2068,10 @@ class SifreliApp {
   }
 
   private async persistSessionOnClose(): Promise<void> {
+    if (window.innerWidth >= 640 && window.innerHeight >= 420) {
+      this.settings.window_width = Math.min(3840, Math.round(window.innerWidth));
+      this.settings.window_height = Math.min(2160, Math.round(window.innerHeight));
+    }
     if (this.settings.reload_files_on_startup) {
       const { openFiles, activeFile } = this.collectSessionFiles();
       this.settings.last_open_files = openFiles;
@@ -2962,6 +3001,17 @@ class SifreliApp {
       return false;
     }
 
+    const prevEd = this.editorForTab(tab.id);
+    const prevScrollTop = prevEd
+      ? prevEd.view.scrollDOM.scrollTop
+      : (tab.scrollTop ?? 0);
+    const prevScrollLeft = prevEd
+      ? prevEd.view.scrollDOM.scrollLeft
+      : (tab.scrollLeft ?? 0);
+    const prevLine = prevEd
+      ? prevEd.getCurrentLineNumber()
+      : tab.editorState.doc.lineAt(tab.editorState.selection.main.head).number;
+
     tab.isEncrypted = resp.is_encrypted;
     tab.usedMasterPassword = resp.used_master;
     tab.isModified = false;
@@ -2986,16 +3036,24 @@ class SifreliApp {
       effectiveReadOnly,
       tab.wordWrap
     );
+    tab.scrollTop = prevScrollTop;
+    tab.scrollLeft = prevScrollLeft;
 
     if (!this.lockScreen?.isLocked()) {
       const targetEd = this.editorForTab(tab.id);
       if (targetEd) {
         this.suppressingDirty = true;
         targetEd.setState(tab.editorState, effectiveReadOnly, tab.wordWrap);
+        const clampedLine = Math.max(1, Math.min(prevLine, targetEd.getLineCount()));
+        if (clampedLine > 1) {
+          targetEd.jumpToLocation(clampedLine, 0, 0);
+        }
         this.suppressingDirty = false;
+        this.restoreTabScroll(tab, targetEd);
       }
     }
     this.renderTabs();
+    this.scrollActiveTabIntoView();
     this.renderRightPaneHeader();
     this.updateWindowTitle();
     this.updateStatusBar();
@@ -3249,6 +3307,7 @@ class SifreliApp {
       }
     }
     this.renderTabs();
+    this.renderRightPaneHeader();
     if (total > 0) {
       this.toast.show(
         `Replaced ${total} occurrence(s) across ${filesChanged} file(s).`,
@@ -3305,7 +3364,7 @@ class SifreliApp {
     mode: "name" | "path" | "type" | "length" | "modified"
   ): void {
     if (this.tabs.length <= 1) return;
-    const textLen = (t: TabDoc) => this.getTabText(t).length;
+    const textLen = (t: TabDoc) => this.getTabLength(t);
 
     this.tabs.sort((a, b) => {
       if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
@@ -3386,7 +3445,7 @@ class SifreliApp {
           isModified: t.isModified,
           pathDir: t.filePath ? dirname(t.filePath) : "",
           isEncrypted: t.isEncrypted,
-          size: this.getTabText(t).length,
+          size: this.getTabLength(t),
           mtime: t.mtime,
           isActive: t.id === this.activeTabId || (this.splitActive && t.id === this.rightTabId),
         })),
@@ -3554,25 +3613,50 @@ class SifreliApp {
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, width, height);
 
+    const rulerRect = this.rulerBarEl.getBoundingClientRect();
+    const activeHost =
+      this.splitActive && this.focusedPane === "right"
+        ? this.rightEditorHostEl
+        : this.editorHostEl;
+    const hostRect = activeHost.getBoundingClientRect();
+    const paneLeft = Math.max(0, hostRect.left - rulerRect.left);
+    const paneRight = Math.min(width, hostRect.right - rulerRect.left);
+
     const gutterW = this.editor.getGutterWidth();
     const scrollLeft = this.editor.getScrollLeft();
     const charW = this.editor.getCharWidth();
     const contentPadLeft = 6;
-    const originX = gutterW + contentPadLeft - scrollLeft;
+    const clipLeft = paneLeft + gutterW;
+    const clipW = Math.max(0, paneRight - clipLeft);
+    const originX = clipLeft + contentPadLeft - scrollLeft;
     const [fontFamily, fontSizePt] = this.currentFont();
+
+    if (this.splitActive && paneLeft > 0) {
+      const border = styles.getPropertyValue("--border").trim() || "#333842";
+      ctx.fillStyle = border;
+      ctx.fillRect(Math.round(paneLeft) - 1, 0, 1, height);
+    }
 
     ctx.save();
     ctx.beginPath();
-    ctx.rect(gutterW, 0, Math.max(0, width - gutterW), height);
+    ctx.rect(clipLeft, 0, clipW, height);
     ctx.clip();
 
     ctx.font = `${fontSizePt}pt "${fontFamily}", monospace`;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
 
-    const firstCol = Math.max(0, Math.floor((gutterW - originX) / charW));
-    const maxCol = Math.ceil((width - originX) / charW) + 2;
-    const curCol0 = this.editor.getCurrentCol() - 1;
+    const firstCol = Math.max(0, Math.floor((clipLeft - originX) / charW));
+    const maxCol = Math.ceil((paneRight - originX) / charW) + 2;
+
+    let curCol0 = this.editor.getVisualCol() - 1;
+    if (this.activeTab()?.wordWrap) {
+      const cursorHostX = this.editor.getCursorCoordsX();
+      if (cursorHostX !== null && charW > 0) {
+        const visualX = paneLeft + cursorHostX;
+        curCol0 = Math.max(0, Math.round((visualX - originX) / charW));
+      }
+    }
 
     for (let col = firstCol; col <= maxCol; col++) {
       const x = originX + col * charW;

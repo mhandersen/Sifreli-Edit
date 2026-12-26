@@ -850,7 +850,10 @@ export class SifreliEditor {
   public updateBlockCursorWidth(): void {
     const cw = this.view.defaultCharacterWidth;
     if (cw > 2) {
-      document.documentElement.style.setProperty("--block-cursor-w", `${cw}px`);
+      this.view.dom.parentElement?.style.setProperty(
+        "--block-cursor-w",
+        `${cw}px`
+      );
     }
   }
 
@@ -881,6 +884,36 @@ export class SifreliEditor {
     const pos = state.selection.main.head;
     const lineObj = state.doc.lineAt(pos);
     return pos - lineObj.from + 1;
+  }
+
+  /** Visual 1-based column expanding tab stops and counting grapheme clusters as 1 column. */
+  public getVisualCol(): number {
+    const state = this.view.state;
+    const pos = state.selection.main.head;
+    const lineObj = state.doc.lineAt(pos);
+    const before = state.sliceDoc(lineObj.from, pos);
+    const tabW = Math.max(1, this.tabSpacesCount || 6);
+    let col0 = 0;
+    if (graphemeSegmenter) {
+      for (const seg of graphemeSegmenter.segment(before)) {
+        if (seg.segment === "\t") {
+          col0 = Math.floor(col0 / tabW) * tabW + tabW;
+        } else {
+          col0 += 1;
+        }
+      }
+    } else {
+      for (let i = 0; i < before.length; ) {
+        const cp = before.codePointAt(i)!;
+        if (cp === 9) {
+          col0 = Math.floor(col0 / tabW) * tabW + tabW;
+        } else {
+          col0 += 1;
+        }
+        i += cp > 0xffff ? 2 : 1;
+      }
+    }
+    return col0 + 1;
   }
 
   // -------------------------------------------------------------------------
@@ -1316,7 +1349,10 @@ export class SifreliEditor {
     const iter = set.iter();
     while (iter.value) {
       const lineObj = doc.lineAt(Math.min(iter.from, doc.length));
-      result.push({ line: lineObj.number, text: lineObj.text.trim() });
+      result.push({
+        line: lineObj.number,
+        text: buildPreviewSnippet(lineObj.text, 0, 0),
+      });
       iter.next();
     }
     return result;

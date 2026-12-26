@@ -114,9 +114,10 @@ export function showSettingsDialog(
               <label class="form-label">Interface language:</label>
               <select class="select-input st-lang">
                 <option value="en">English</option>
-                <option value="da">Dansk</option>
+                <option value="da" disabled>Dansk (coming soon)</option>
               </select>
             </div>
+            <div class="muted-line">Additional interface translations are planned for a future release.</div>
           </div>
           <div class="settings-group">
             <div class="settings-group-title">File Info</div>

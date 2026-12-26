@@ -311,6 +311,17 @@ export function showArchiveDialog(
     };
 
     const loadEntries = async () => {
+      detailEl.textContent = "Loading archived files...";
+      tbody.innerHTML = "";
+      const loadingTr = document.createElement("tr");
+      const loadingTd = document.createElement("td");
+      loadingTd.colSpan = 4;
+      loadingTd.className = "muted-line";
+      loadingTd.style.textAlign = "center";
+      loadingTd.style.padding = "18px 8px";
+      loadingTd.textContent = "Decrypting archive metadata...";
+      loadingTr.appendChild(loadingTd);
+      tbody.appendChild(loadingTr);
       try {
         entries = await invoke<ArchivedFileEntry[]>("cmd_list_archived_files", {
           archiveFolder: callbacks.archiveFolder,
@@ -320,6 +331,7 @@ export function showArchiveDialog(
         }
         renderTable();
       } catch (err) {
+        tbody.innerHTML = "";
         detailEl.textContent = String(err);
       }
     };

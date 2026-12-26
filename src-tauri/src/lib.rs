@@ -1711,6 +1711,13 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            // Restore persisted window dimensions within safe bounds
+            let cfg = settings::load_settings();
+            let w = cfg.window_width.clamp(640, 3840);
+            let h = cfg.window_height.clamp(420, 2160);
+            if let Some(main_win) = app.get_webview_window("main") {
+                let _ = main_win.set_size(tauri::LogicalSize::new(f64::from(w), f64::from(h)));
+            }
             #[cfg(windows)]
             start_windows_session_watcher(app.handle().clone());
             Ok(())

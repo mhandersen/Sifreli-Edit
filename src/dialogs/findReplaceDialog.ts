@@ -164,6 +164,7 @@ export class FindReplacePanel {
     if (state.wrap !== undefined) this.wrapCb.checked = state.wrap;
 
     this.root.classList.remove("hidden");
+    constrainFloatingToViewport(this.root);
     this.findInput.focus();
     this.findInput.select();
   }
