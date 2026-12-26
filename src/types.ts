@@ -70,6 +70,8 @@ export interface AppSettings {
   show_ruler: boolean;
   show_cursor_indicator: boolean;
   show_whitespace: boolean;
+  tab_use_spaces: boolean;
+  tab_spaces_count: number;
   editor_font_preset: number;
   editor_font_zoom: number;
   zoom_with_ctrl_wheel: boolean;

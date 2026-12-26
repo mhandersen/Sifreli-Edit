@@ -143,6 +143,8 @@ class SifreliApp {
       showLineNumbers: this.settings.show_line_numbers,
       showCursorIndicator: Boolean(this.settings.show_cursor_indicator),
       showWhitespace: Boolean(this.settings.show_whitespace),
+      tabUseSpaces: Boolean(this.settings.tab_use_spaces),
+      tabSpacesCount: Math.max(1, Math.min(16, Number(this.settings.tab_spaces_count) || 6)),
       fontFamily,
       fontSizePt: baseSize,
     };
@@ -3781,6 +3783,13 @@ class SifreliApp {
     this.toolbar.setVisible(this.settings.show_toolbar !== false);
     this.primaryEditor.setBlockCursor(Boolean(this.settings.block_cursor));
     this.secondaryEditor.setBlockCursor(Boolean(this.settings.block_cursor));
+    const tabUseSpaces = Boolean(this.settings.tab_use_spaces);
+    const tabSpacesCount = Math.max(
+      1,
+      Math.min(16, Number(this.settings.tab_spaces_count) || 6)
+    );
+    this.primaryEditor.setTabSettings(tabUseSpaces, tabSpacesCount);
+    this.secondaryEditor.setTabSettings(tabUseSpaces, tabSpacesCount);
     this.applyEditorFont();
     this.updateStatusBar();
     this.updateRulerAndIndicator();

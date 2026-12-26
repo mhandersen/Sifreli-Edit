@@ -61,6 +61,7 @@ export function printDocument(opts: PrintDocumentOptions): void {
     ? opts.fontFamily
     : "Consolas";
   const fontSizePt = safeFontSize(opts.fontSizePt);
+  const tabSize = Math.max(1, Math.min(16, Math.floor(Number(s.tab_spaces_count) || 6)));
   const headerLeft = escapeCssString(opts.title);
   const headerRight = escapeCssString(formatPrintTimestamp(new Date()));
 
@@ -140,7 +141,7 @@ export function printDocument(opts: PrintDocumentOptions): void {
       font-family: inherit;
       font-size: inherit;
       line-height: inherit;
-      tab-size: 4;
+      tab-size: ${tabSize};
     }
     .code-table {
       width: 100%;
@@ -164,7 +165,7 @@ export function printDocument(opts: PrintDocumentOptions): void {
       white-space: pre-wrap;
       word-break: break-word;
       vertical-align: top;
-      tab-size: 4;
+      tab-size: ${tabSize};
     }
   `;
 

@@ -28,7 +28,7 @@ const COLOR_AREAS: ColorAreaSpec[] = [
   { label: "Multi-line caret", fgKey: "multi_caret_fg", bgKey: null },
 ];
 
-type PageId = "general" | "print" | "visual" | "colors" | "files" | "security";
+type PageId = "general" | "edit" | "print" | "visual" | "colors" | "files" | "security";
 
 export interface SettingsDialogResult {
   saved: boolean;
@@ -69,6 +69,7 @@ export function showSettingsDialog(
       <div class="settings-body">
         <nav class="settings-tree">
           <button type="button" class="tree-item active" data-page="general">General</button>
+          <button type="button" class="tree-item tree-child" data-page="edit">Edit</button>
           <button type="button" class="tree-item tree-child" data-page="print">Print</button>
           <button type="button" class="tree-item" data-page="visual">Visual</button>
           <button type="button" class="tree-item tree-child" data-page="colors">Colors</button>
@@ -225,6 +226,81 @@ export function showSettingsDialog(
           } catch (err) {
             await showMessageDialog("Import Settings", String(err));
           }
+        });
+      } else if (activePage === "edit") {
+        const useSpaces = Boolean(draft.tab_use_spaces);
+        const spacesCount = Math.max(
+          1,
+          Math.min(16, Number(draft.tab_spaces_count) || 6)
+        );
+        draft.tab_spaces_count = spacesCount;
+
+        contentEl.innerHTML = `
+          <div class="settings-group">
+            <div class="settings-group-title">Tab Key</div>
+            <div style="display:flex;flex-direction:column;gap:8px">
+              <label class="cb-label">
+                <input type="radio" name="edTabMode" value="tab" class="ed-tab-char" />
+                Insert Tab character (<code>\\t</code>)
+              </label>
+              <label class="cb-label">
+                <input type="radio" name="edTabMode" value="spaces" class="ed-tab-spaces" />
+                Insert spaces instead of Tab
+              </label>
+              <div class="form-row" style="margin-top:4px">
+                <label class="form-label" style="width:185px">Number of spaces / Tab width:</label>
+                <input type="number" class="text-input ed-tab-count" min="1" max="16" style="max-width:90px" />
+                <span class="muted-line">(1–16 spaces, default: 6)</span>
+              </div>
+              <div class="muted-line ed-tab-hint"></div>
+            </div>
+          </div>
+        `;
+
+        const radioTab = contentEl.querySelector(".ed-tab-char") as HTMLInputElement;
+        const radioSpaces = contentEl.querySelector(".ed-tab-spaces") as HTMLInputElement;
+        const countEl = contentEl.querySelector(".ed-tab-count") as HTMLInputElement;
+        const hintEl = contentEl.querySelector(".ed-tab-hint") as HTMLDivElement;
+
+        radioTab.checked = !useSpaces;
+        radioSpaces.checked = useSpaces;
+        countEl.value = String(spacesCount);
+
+        const syncTabHint = () => {
+          const n = Math.max(1, Math.min(16, Number(draft.tab_spaces_count) || 6));
+          hintEl.textContent = draft.tab_use_spaces
+            ? `Pressing Tab inserts ${n} space${n === 1 ? "" : "s"} at the cursor (Shift+Tab unindents).`
+            : `Pressing Tab inserts a literal TAB character displayed ${n} space${n === 1 ? "" : "s"} wide (Shift+Tab unindents).`;
+        };
+        syncTabHint();
+
+        radioTab.addEventListener("change", () => {
+          if (radioTab.checked) {
+            draft.tab_use_spaces = false;
+            syncTabHint();
+          }
+        });
+        radioSpaces.addEventListener("change", () => {
+          if (radioSpaces.checked) {
+            draft.tab_use_spaces = true;
+            syncTabHint();
+          }
+        });
+        countEl.addEventListener("input", () => {
+          const parsed = parseInt(countEl.value, 10);
+          if (!Number.isNaN(parsed)) {
+            draft.tab_spaces_count = Math.max(1, Math.min(16, parsed));
+            syncTabHint();
+          }
+        });
+        countEl.addEventListener("blur", () => {
+          const clamped = Math.max(
+            1,
+            Math.min(16, parseInt(countEl.value, 10) || 6)
+          );
+          draft.tab_spaces_count = clamped;
+          countEl.value = String(clamped);
+          syncTabHint();
         });
       } else if (activePage === "print") {
         contentEl.innerHTML = `

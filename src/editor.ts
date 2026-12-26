@@ -5,7 +5,6 @@ import {
   deleteLine as cmDeleteLine,
   history,
   historyKeymap,
-  indentWithTab,
   moveLineDown as cmMoveLineDown,
   moveLineUp as cmMoveLineUp,
   redo as cmRedo,
@@ -256,6 +255,7 @@ const fontComp = new Compartment();
 const readOnlyComp = new Compartment();
 const wordWrapComp = new Compartment();
 const whitespaceComp = new Compartment();
+const tabSizeComp = new Compartment();
 
 export class SifreliEditor {
   public readonly view: EditorView;
@@ -263,6 +263,8 @@ export class SifreliEditor {
   private showLineNumbers: boolean;
   private showCursorIndicator: boolean;
   private showWhitespace: boolean;
+  private tabUseSpaces: boolean;
+  private tabSpacesCount: number;
   private fontFamily: string;
   private fontSizePt: number;
   private overwriteMode = false;
@@ -274,6 +276,8 @@ export class SifreliEditor {
       showLineNumbers: boolean;
       showCursorIndicator: boolean;
       showWhitespace: boolean;
+      tabUseSpaces: boolean;
+      tabSpacesCount: number;
       fontFamily: string;
       fontSizePt: number;
     },
@@ -282,6 +286,8 @@ export class SifreliEditor {
     this.showLineNumbers = opts.showLineNumbers;
     this.showCursorIndicator = opts.showCursorIndicator;
     this.showWhitespace = opts.showWhitespace;
+    this.tabUseSpaces = opts.tabUseSpaces;
+    this.tabSpacesCount = Math.max(1, Math.min(16, Math.floor(opts.tabSpacesCount) || 6));
     this.fontFamily = opts.fontFamily;
     this.fontSizePt = opts.fontSizePt;
     this.callbacks = callbacks;
@@ -336,6 +342,7 @@ export class SifreliEditor {
         whitespaceComp.of(
           this.showWhitespace ? highlightWhitespace() : []
         ),
+        tabSizeComp.of(EditorState.tabSize.of(this.tabSpacesCount)),
         EditorState.transactionFilter.of((tr) => {
           if (
             !this.overwriteMode ||
@@ -445,7 +452,14 @@ export class SifreliEditor {
               return true;
             },
           },
-          indentWithTab,
+          {
+            key: "Tab",
+            run: (view) => this.handleTabKey(view),
+          },
+          {
+            key: "Shift-Tab",
+            run: (view) => this.handleShiftTabKey(view),
+          },
           ...defaultKeymap,
           ...historyKeymap.filter((b) => b.key !== "Mod-u" && b.key !== "Alt-u"),
         ]),
@@ -483,9 +497,102 @@ export class SifreliEditor {
         whitespaceComp.reconfigure(
           this.showWhitespace ? highlightWhitespace() : []
         ),
+        tabSizeComp.reconfigure(EditorState.tabSize.of(this.tabSpacesCount)),
       ],
     });
     this.emitCursor(this.view.state);
+  }
+
+  public setTabSettings(useSpaces: boolean, spacesCount: number): void {
+    this.tabUseSpaces = useSpaces;
+    this.tabSpacesCount = Math.max(1, Math.min(16, Math.floor(spacesCount) || 6));
+    this.view.dispatch({
+      effects: tabSizeComp.reconfigure(
+        EditorState.tabSize.of(this.tabSpacesCount)
+      ),
+    });
+  }
+
+  private handleTabKey(view: EditorView): boolean {
+    if (view.state.readOnly) return true;
+    const state = view.state;
+    const doc = state.doc;
+    const unit = this.tabUseSpaces ? " ".repeat(this.tabSpacesCount) : "\t";
+
+    const isMultiLine = state.selection.ranges.some((r) => {
+      if (r.empty) return false;
+      const endPos =
+        r.to > r.from && r.to === doc.lineAt(r.to).from ? r.to - 1 : r.to;
+      return doc.lineAt(r.from).number < doc.lineAt(endPos).number;
+    });
+
+    if (!isMultiLine) {
+      view.dispatch(
+        state.changeByRange((range) => ({
+          changes: { from: range.from, to: range.to, insert: unit },
+          range: EditorSelection.cursor(range.from + unit.length),
+        })),
+        { scrollIntoView: true }
+      );
+      return true;
+    }
+
+    const lineNums = new Set<number>();
+    for (const r of state.selection.ranges) {
+      const startLn = doc.lineAt(r.from).number;
+      const endPos =
+        r.to > r.from && r.to === doc.lineAt(r.to).from ? r.to - 1 : r.to;
+      const endLn = doc.lineAt(endPos).number;
+      for (let ln = startLn; ln <= endLn; ln++) {
+        lineNums.add(ln);
+      }
+    }
+    const changes: ChangeSpec[] = Array.from(lineNums)
+      .sort((a, b) => a - b)
+      .map((ln) => ({ from: doc.line(ln).from, insert: unit }));
+    if (changes.length > 0) {
+      view.dispatch({ changes, scrollIntoView: true });
+    }
+    return true;
+  }
+
+  private handleShiftTabKey(view: EditorView): boolean {
+    if (view.state.readOnly) return true;
+    const state = view.state;
+    const doc = state.doc;
+    const lineNums = new Set<number>();
+    for (const r of state.selection.ranges) {
+      const startLn = doc.lineAt(r.from).number;
+      const endPos =
+        r.to > r.from && r.to === doc.lineAt(r.to).from ? r.to - 1 : r.to;
+      const endLn = doc.lineAt(endPos).number;
+      for (let ln = startLn; ln <= endLn; ln++) {
+        lineNums.add(ln);
+      }
+    }
+    const changes: ChangeSpec[] = [];
+    for (const ln of Array.from(lineNums).sort((a, b) => a - b)) {
+      const line = doc.line(ln);
+      if (line.text.startsWith("\t")) {
+        changes.push({ from: line.from, to: line.from + 1, insert: "" });
+      } else {
+        let remove = 0;
+        while (
+          remove < this.tabSpacesCount &&
+          remove < line.text.length &&
+          line.text[remove] === " "
+        ) {
+          remove++;
+        }
+        if (remove > 0) {
+          changes.push({ from: line.from, to: line.from + remove, insert: "" });
+        }
+      }
+    }
+    if (changes.length > 0) {
+      view.dispatch({ changes, scrollIntoView: true });
+    }
+    return true;
   }
 
   public setShowWhitespace(show: boolean): void {
