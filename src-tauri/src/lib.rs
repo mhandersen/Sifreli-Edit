@@ -675,15 +675,28 @@ static SESSION_APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
 
 #[cfg(windows)]
 fn handle_windows_session_lock(handle: &tauri::AppHandle) {
-    let cfg = settings::load_settings();
-    if !cfg.lock_on_windows_lock
-        || !cfg.master_password_enabled
-        || cfg.master_password_verifier.is_none()
-    {
+    let state = handle.state::<AppState>();
+    let (should_lock, clear_cb) = match settings::load_settings_strict() {
+        Ok(cfg) => (
+            cfg.lock_on_windows_lock
+                && cfg.master_password_enabled
+                && cfg.master_password_verifier.is_some(),
+            cfg.clear_clipboard_on_lock,
+        ),
+        Err(_) => {
+            // Fail closed if settings.json is transiently unreadable while Master Password is unlocked
+            let has_master = state
+                .master_password
+                .lock()
+                .map(|g| g.is_some())
+                .unwrap_or(false);
+            (has_master, true)
+        }
+    };
+    if !should_lock {
         return;
     }
-    let state = handle.state::<AppState>();
-    let _ = lock_app_state(&state, cfg.clear_clipboard_on_lock);
+    let _ = lock_app_state(&state, clear_cb);
     let _ = handle.emit("sifreli://session-locked", ());
 }
 

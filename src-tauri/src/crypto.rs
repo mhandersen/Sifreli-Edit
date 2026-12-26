@@ -325,7 +325,7 @@ pub fn encrypt_file_with_params(
 }
 
 pub fn is_sifr_payload(raw_bytes: &[u8]) -> bool {
-    // Fast pre-check so large plaintext files never allocate a JSON AST
+    // Fast pre-check so large plaintext files never invoke serde_json
     let trimmed = raw_bytes
         .iter()
         .position(|b| !b.is_ascii_whitespace())
@@ -334,26 +334,13 @@ pub fn is_sifr_payload(raw_bytes: &[u8]) -> bool {
     if !trimmed.starts_with(b"{") {
         return false;
     }
-    let prefix_len = trimmed.len().min(512);
-    let Ok(prefix) = std::str::from_utf8(&trimmed[..prefix_len]) else {
-        return false;
-    };
+    let prefix = String::from_utf8_lossy(&trimmed[..trimmed.len().min(512)]);
     if !prefix.contains(FILE_MAGIC) {
         return false;
     }
-    let Ok(text) = std::str::from_utf8(trimmed) else {
-        return false;
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(text) else {
-        return false;
-    };
-    let Some(obj) = val.as_object() else {
-        return false;
-    };
-    obj.get("magic").and_then(|v| v.as_str()) == Some(FILE_MAGIC)
-        && obj.contains_key("salt")
-        && obj.contains_key("nonce")
-        && obj.contains_key("ciphertext")
+    serde_json::from_slice::<SifrEnvelope>(trimmed)
+        .map(|env| env.magic == FILE_MAGIC)
+        .unwrap_or(false)
 }
 
 pub fn extract_kdf_params(raw_bytes: &[u8]) -> Option<KdfParams> {

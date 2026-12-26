@@ -225,8 +225,9 @@ pub fn ensure_canonical_local_dir(dir: &Path) -> Result<PathBuf, String> {
     Ok(canon)
 }
 
-/// True if `path` resolves to Sifreli Edit's own `settings.json` (regardless of
-/// `/` vs `\` separators, `.` segments, symlinks/junctions, or 8.3 short names).
+/// True if `path` resolves to Sifreli Edit's own `settings.json` or any file inside
+/// Sifreli Edit's internal AppData config directory (regardless of `/` vs `\` separators,
+/// `.` segments, symlinks/junctions, or Windows 8.3 short names like `SETTIN~1.JSO`).
 pub fn resolves_to_settings_file(path: &Path) -> bool {
     let settings_p = crate::settings::settings_path();
 
@@ -241,35 +242,31 @@ pub fn resolves_to_settings_file(path: &Path) -> bool {
         return true;
     }
 
-    // 2. Canonicalized parent + case-insensitive filename check
-    if let (Some(p_parent), Some(p_name), Some(s_parent), Some(s_name)) = (
-        path.parent(),
-        path.file_name(),
-        settings_p.parent(),
-        settings_p.file_name(),
-    ) {
+    // 2. Canonicalized parent check: reject any target residing inside Sifreli's config dir
+    // (covers 8.3 short filenames such as SETTIN~1.JSO as well as temp files).
+    if let (Some(p_parent), Some(s_parent)) = (path.parent(), settings_p.parent()) {
         let p_parent_eff = if p_parent.as_os_str().is_empty() {
             Path::new(".")
         } else {
             p_parent
         };
-        if p_name
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&s_name.to_string_lossy())
-        {
-            if reject_ancestor_symlinks(p_parent_eff).is_err() {
-                return true;
-            }
-            if let (Ok(cp), Ok(cs)) = (
-                fs::canonicalize(p_parent_eff),
-                fs::canonicalize(s_parent),
-            ) {
-                if cp
+        if reject_ancestor_symlinks(p_parent_eff).is_err() {
+            if let (Some(p_name), Some(s_name)) = (path.file_name(), settings_p.file_name()) {
+                if p_name
                     .to_string_lossy()
-                    .eq_ignore_ascii_case(&cs.to_string_lossy())
+                    .eq_ignore_ascii_case(&s_name.to_string_lossy())
                 {
                     return true;
                 }
+            }
+            return false;
+        }
+        if let (Ok(cp), Ok(cs)) = (fs::canonicalize(p_parent_eff), fs::canonicalize(s_parent)) {
+            if cp
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&cs.to_string_lossy())
+            {
+                return true;
             }
         }
     }
