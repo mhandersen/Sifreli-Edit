@@ -1063,6 +1063,7 @@ async fn cmd_save_file(
     use_master: bool,
     use_session_password: bool,
     metadata: Option<FileMetadata>,
+    encoding: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<SaveFileResponse, String> {
     ensure_unlocked(&state)?;
@@ -1137,7 +1138,7 @@ async fn cmd_save_file(
     let pw_for_store = resolved_pw.clone();
     let saved_path = path.clone();
     let resp = tauri::async_runtime::spawn_blocking(move || {
-        file_ops::save_file_blocking(
+        file_ops::save_file_blocking_with_encoding(
             &path,
             &content,
             encrypted,
@@ -1145,6 +1146,7 @@ async fn cmd_save_file(
             backup.as_ref(),
             metadata.as_ref(),
             kdf_preset.as_deref(),
+            encoding.as_deref(),
         )
     })
     .await
@@ -1181,6 +1183,7 @@ async fn cmd_archive_file(
     archive_folder: String,
     move_file: bool,
     overwrite: bool,
+    encoding: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<ArchiveFileResponse, String> {
     ensure_unlocked(&state)?;
@@ -1242,7 +1245,7 @@ async fn cmd_archive_file(
 
     let _kdf_guard = state.kdf_gate.lock().await;
     let res = tauri::async_runtime::spawn_blocking(move || {
-        file_ops::archive_file_blocking(
+        file_ops::archive_file_blocking_with_encoding(
             &source_path,
             &content,
             encrypted,
@@ -1252,6 +1255,7 @@ async fn cmd_archive_file(
             move_file,
             overwrite,
             kdf_preset.as_deref(),
+            encoding.as_deref(),
         )
     })
     .await

@@ -121,6 +121,13 @@ export function emptyFileMetadata(defaultAuthor = ""): FileMetadata {
   return { author: defaultAuthor.trim(), description: "", tags: [] };
 }
 
+export type TextEncoding =
+  | "utf8"
+  | "utf8-bom"
+  | "utf16le"
+  | "utf16be"
+  | "windows-1252";
+
 export type OpenFileResponse =
   | {
       status: "ok";
@@ -130,6 +137,7 @@ export type OpenFileResponse =
       used_master: boolean;
       mtime: number;
       metadata: FileMetadata;
+      encoding?: TextEncoding;
     }
   | { status: "need_password"; path: string; master_failed: boolean }
   | { status: "wrong_password"; path: string }
@@ -139,6 +147,7 @@ export type OpenFileResponse =
 export interface SaveFileResponse {
   mtime: number;
   backup_error: string | null;
+  encoding?: TextEncoding;
 }
 
 export interface TabDoc {
@@ -148,12 +157,14 @@ export interface TabDoc {
   isEncrypted: boolean;
   usedMasterPassword?: boolean;
   isModified: boolean;
+  editVersion?: number;
   mtime: number;
   fontZoom: number;
   wordWrap: boolean;
   readOnly: boolean;
   pinned: boolean;
   lineEnding: "CRLF" | "LF";
+  encoding?: TextEncoding;
   scrollTop?: number;
   scrollLeft?: number;
   metadata: FileMetadata;

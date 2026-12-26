@@ -42,7 +42,7 @@ fn find_line_matches(
     query: &str,
     case_sensitive: bool,
     whole_word: bool,
-) -> Vec<(usize, usize, String)> {
+) -> Vec<(usize, usize, usize, String)> {
     let mut matches = Vec::new();
     if query.is_empty() {
         return matches;
@@ -53,14 +53,86 @@ fn find_line_matches(
     } else {
         query.to_lowercase()
     };
+    let query_utf16_len = query.encode_utf16().count();
 
     for (idx, line) in text.lines().enumerate() {
         let line_num = idx + 1;
-        let haystack = if case_sensitive {
-            line.to_string()
-        } else {
-            line.to_lowercase()
-        };
+
+        if case_sensitive || line.is_ascii() {
+            let owned_lower;
+            let haystack: &str = if case_sensitive {
+                line
+            } else {
+                owned_lower = line.to_ascii_lowercase();
+                &owned_lower
+            };
+            let is_ascii = line.is_ascii();
+            let mut last_byte = 0usize;
+            let mut last_utf16 = 0usize;
+            let mut search_from = 0usize;
+            while search_from < haystack.len() {
+                let Some(rel_pos) = haystack[search_from..].find(&needle) else {
+                    break;
+                };
+                let byte_pos = search_from + rel_pos;
+                let byte_end = byte_pos + needle.len();
+
+                if whole_word {
+                    let before_ok = haystack[..byte_pos]
+                        .chars()
+                        .next_back()
+                        .map(|c| !is_word_char(c))
+                        .unwrap_or(true);
+                    let after_ok = haystack[byte_end..]
+                        .chars()
+                        .next()
+                        .map(|c| !is_word_char(c))
+                        .unwrap_or(true);
+                    if !(before_ok && after_ok) {
+                        let step = haystack[byte_pos..]
+                            .chars()
+                            .next()
+                            .map(|c| c.len_utf8())
+                            .unwrap_or(1);
+                        search_from = byte_pos + step;
+                        continue;
+                    }
+                }
+
+                let col_utf16 = if is_ascii {
+                    byte_pos
+                } else {
+                    last_utf16 += haystack[last_byte..byte_pos].encode_utf16().count();
+                    last_byte = byte_pos;
+                    last_utf16
+                };
+                matches.push((line_num, col_utf16, query_utf16_len, line.trim().to_string()));
+                search_from = byte_end.max(byte_pos + 1);
+            }
+            continue;
+        }
+
+        // Non-ASCII case-insensitive path: map lowered byte positions back to original
+        // UTF-8 byte offsets and UTF-16 columns so length-changing case folds (e.g. İ -> i\u{0307})
+        // never drift match offsets or whole-word boundaries.
+        let mut haystack = String::with_capacity(line.len());
+        let mut orig_byte_map: Vec<usize> = Vec::with_capacity(line.len() + 1);
+        let mut orig_utf16_map: Vec<usize> = Vec::with_capacity(line.len() + 1);
+        let mut orig_utf16 = 0usize;
+        for (orig_b, ch) in line.char_indices() {
+            let start_len = haystack.len();
+            for lc in ch.to_lowercase() {
+                haystack.push(lc);
+            }
+            let added_bytes = haystack.len() - start_len;
+            for _ in 0..added_bytes {
+                orig_byte_map.push(orig_b);
+                orig_utf16_map.push(orig_utf16);
+            }
+            orig_utf16 += ch.len_utf16();
+        }
+        orig_byte_map.push(line.len());
+        orig_utf16_map.push(orig_utf16);
 
         let mut search_from = 0usize;
         while search_from < haystack.len() {
@@ -71,18 +143,19 @@ fn find_line_matches(
             let byte_end = byte_pos + needle.len();
 
             if whole_word {
-                let before_ok = haystack[..byte_pos]
+                let orig_start = orig_byte_map[byte_pos];
+                let orig_end = orig_byte_map[byte_end];
+                let before_ok = line[..orig_start]
                     .chars()
                     .next_back()
                     .map(|c| !is_word_char(c))
                     .unwrap_or(true);
-                let after_ok = haystack[byte_end..]
+                let after_ok = line[orig_end..]
                     .chars()
                     .next()
                     .map(|c| !is_word_char(c))
                     .unwrap_or(true);
                 if !(before_ok && after_ok) {
-                    // Advance by one char
                     let step = haystack[byte_pos..]
                         .chars()
                         .next()
@@ -93,9 +166,11 @@ fn find_line_matches(
                 }
             }
 
-            // Convert byte offset to UTF-16 code unit offset for JS/CodeMirror compatibility
-            let col_utf16 = haystack[..byte_pos].encode_utf16().count();
-            matches.push((line_num, col_utf16, line.trim().to_string()));
+            let col_utf16 = orig_utf16_map[byte_pos];
+            let match_utf16_len = orig_utf16_map[byte_end]
+                .saturating_sub(col_utf16)
+                .max(1);
+            matches.push((line_num, col_utf16, match_utf16_len, line.trim().to_string()));
             search_from = byte_end.max(byte_pos + 1);
         }
     }
@@ -130,7 +205,6 @@ pub fn search_folder_blocking(
         });
     }
 
-    let query_utf16_len = query.encode_utf16().count();
     let mut hits = Vec::new();
     let mut total_matches = 0usize;
     let mut matched_files = 0usize;
@@ -182,11 +256,7 @@ pub fn search_folder_blocking(
                     continue;
                 }
             } else {
-                let txt = std::str::from_utf8(&raw)
-                    .map(|s| Zeroizing::new(s.to_string()))
-                    .unwrap_or_else(|_| {
-                        Zeroizing::new(String::from_utf8_lossy(&raw).into_owned())
-                    });
+                let (txt, _) = file_ops::decode_plaintext_bytes(&raw);
                 (txt, FileMetadata::default())
             };
 
@@ -230,14 +300,14 @@ pub fn search_folder_blocking(
 
         let line_hits = find_line_matches(&text, query, case_sensitive, whole_word);
         file_hit_count += line_hits.len();
-        for (line, col, preview) in line_hits {
+        for (line, col, length, preview) in line_hits {
             if hits.len() < MAX_RETURNED_HITS {
                 hits.push(FolderSearchHit {
                     path: path_str.clone(),
                     file_name: file_name.clone(),
                     line,
                     col,
-                    length: query_utf16_len,
+                    length,
                     preview,
                     match_source: None,
                 });
@@ -354,6 +424,69 @@ mod tests {
         .unwrap();
         assert_eq!(author_res.matched_files, 1);
         assert_eq!(author_res.hits[0].match_source.as_deref(), Some("Author"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_folder_handles_utf16le_win1252_and_turkish_case_folding_offsets() {
+        let dir = env::temp_dir().join("sifreli_tauri_search_unicode_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. UTF-16LE BOM file
+        let u16_path = dir.join("u16.txt");
+        let mut u16_bytes = vec![0xFFu8, 0xFEu8];
+        for u in "Secret runbook\r\nLine 2".encode_utf16() {
+            u16_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        fs::write(&u16_path, &u16_bytes).unwrap();
+
+        // 2. Windows-1252 file ("café æøå")
+        let cp_path = dir.join("cp1252.txt");
+        fs::write(&cp_path, [b'c', b'a', b'f', 0xE9, b' ', 0xE6, 0xF8, 0xE5]).unwrap();
+
+        // 3. Turkish İ case-folding offset test
+        let tr_path = dir.join("turkish.txt");
+        fs::write(&tr_path, "İstanbul İstanbul secret").unwrap();
+
+        let res_secret = search_folder_blocking(
+            dir.to_str().unwrap(),
+            "secret",
+            false,
+            true,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res_secret.matched_files, 2);
+        let tr_hit = res_secret
+            .hits
+            .iter()
+            .find(|h| h.file_name == "turkish.txt")
+            .expect("turkish.txt hit");
+        assert_eq!(tr_hit.col, "İstanbul İstanbul ".encode_utf16().count());
+        assert_eq!(tr_hit.length, "secret".encode_utf16().count());
+
+        let u16_hit = res_secret
+            .hits
+            .iter()
+            .find(|h| h.file_name == "u16.txt")
+            .expect("u16.txt hit");
+        assert_eq!(u16_hit.line, 1);
+        assert_eq!(u16_hit.col, 0);
+
+        let res_cafe = search_folder_blocking(
+            dir.to_str().unwrap(),
+            "café",
+            false,
+            true,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res_cafe.matched_files, 1);
+        assert_eq!(res_cafe.hits[0].file_name, "cp1252.txt");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -15,6 +15,7 @@ import {
   Compartment,
   EditorSelection,
   EditorState,
+  Facet,
   RangeSet,
   RangeSetBuilder,
   StateEffect,
@@ -204,24 +205,87 @@ function findAllMatchRanges(
   const ranges: Array<{ from: number; to: number }> = [];
   if (!query) return ranges;
 
-  const haystack = caseSensitive ? text : text.toLowerCase();
-  const needle = caseSensitive ? query : query.toLowerCase();
-  const qlen = needle.length;
-  let pos = 0;
+  if (caseSensitive) {
+    const qlen = query.length;
+    let pos = 0;
+    while (pos <= text.length - qlen) {
+      const idx = text.indexOf(query, pos);
+      if (idx === -1) break;
+      const end = idx + qlen;
+      if (wholeWord) {
+        const beforeOk = idx === 0 || !isWordChar(text[idx - 1]);
+        const afterOk = end >= text.length || !isWordChar(text[end]);
+        if (!beforeOk || !afterOk) {
+          pos = idx + 1;
+          continue;
+        }
+      }
+      ranges.push({ from: idx, to: end });
+      pos = end;
+    }
+    return ranges;
+  }
 
+  const haystack = text.toLowerCase();
+  const needle = query.toLowerCase();
+  const qlen = needle.length;
+
+  // Fast path: in UTF-16, no Unicode character shrinks under .toLowerCase()
+  // (only expanding chars like Turkish İ U+0130 -> i\u0307 increase length),
+  // so equal length guarantees exact 1:1 index alignment with `text`.
+  if (haystack.length === text.length) {
+    let pos = 0;
+    while (pos <= haystack.length - qlen) {
+      const idx = haystack.indexOf(needle, pos);
+      if (idx === -1) break;
+      const end = idx + qlen;
+      if (wholeWord) {
+        const beforeOk = idx === 0 || !isWordChar(text[idx - 1]);
+        const afterOk = end >= text.length || !isWordChar(text[end]);
+        if (!beforeOk || !afterOk) {
+          pos = idx + 1;
+          continue;
+        }
+      }
+      ranges.push({ from: idx, to: end });
+      pos = end;
+    }
+    return ranges;
+  }
+
+  // Exact path for documents containing length-expanding case folds (e.g. İ):
+  // map every lowered UTF-16 index back to its original [start, end) span in `text`.
+  const origStart = new Int32Array(haystack.length);
+  const origEnd = new Int32Array(haystack.length);
+  let lowerIdx = 0;
+  for (let i = 0; i < text.length; ) {
+    const cp = text.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    const lowerChunk = text.slice(i, i + step).toLowerCase();
+    for (let k = 0; k < lowerChunk.length && lowerIdx < haystack.length; k++) {
+      origStart[lowerIdx] = i;
+      origEnd[lowerIdx] = i + step;
+      lowerIdx++;
+    }
+    i += step;
+  }
+
+  let pos = 0;
   while (pos <= haystack.length - qlen) {
     const idx = haystack.indexOf(needle, pos);
     if (idx === -1) break;
     const end = idx + qlen;
+    const origFrom = origStart[idx];
+    const origTo = origEnd[end - 1];
     if (wholeWord) {
-      const beforeOk = idx === 0 || !isWordChar(text[idx - 1]);
-      const afterOk = end >= text.length || !isWordChar(text[end]);
+      const beforeOk = origFrom === 0 || !isWordChar(text[origFrom - 1]);
+      const afterOk = origTo >= text.length || !isWordChar(text[origTo]);
       if (!beforeOk || !afterOk) {
         pos = idx + 1;
         continue;
       }
     }
-    ranges.push({ from: idx, to: end });
+    ranges.push({ from: origFrom, to: origTo });
     pos = end;
   }
   return ranges;
@@ -256,8 +320,14 @@ const readOnlyComp = new Compartment();
 const wordWrapComp = new Compartment();
 const whitespaceComp = new Compartment();
 const tabSizeComp = new Compartment();
+const overwriteComp = new Compartment();
+
+const overwriteModeFacet = Facet.define<boolean, boolean>({
+  combine: (values) => values.some(Boolean),
+});
 
 export class SifreliEditor {
+  private static readonly viewRegistry = new WeakMap<EditorView, SifreliEditor>();
   public readonly view: EditorView;
   private readonly callbacks: EditorCallbacks;
   private showLineNumbers: boolean;
@@ -296,6 +366,7 @@ export class SifreliEditor {
       state: this.createState(initialText),
       parent: container,
     });
+    SifreliEditor.viewRegistry.set(this.view, this);
   }
 
   private fontExtension(): Extension {
@@ -343,9 +414,10 @@ export class SifreliEditor {
           this.showWhitespace ? highlightWhitespace() : []
         ),
         tabSizeComp.of(EditorState.tabSize.of(this.tabSpacesCount)),
+        overwriteComp.of(overwriteModeFacet.of(this.overwriteMode)),
         EditorState.transactionFilter.of((tr) => {
           if (
-            !this.overwriteMode ||
+            !tr.startState.facet(overwriteModeFacet) ||
             !tr.docChanged ||
             !tr.isUserEvent("input.type") ||
             tr.isUserEvent("input.type.compose") ||
@@ -395,28 +467,28 @@ export class SifreliEditor {
         keymap.of([
           {
             key: "Insert",
-            run: () => {
-              this.toggleOverwriteMode();
+            run: (view) => {
+              const ed = SifreliEditor.viewRegistry.get(view);
+              if (!ed) return false;
+              ed.toggleOverwriteMode();
               return true;
             },
           },
           {
             key: "Mod-c",
-            run: () => {
-              if (!this.view.state.selection.ranges.every((r) => r.empty)) {
-                return false;
-              }
-              void this.copy();
+            run: (view) => {
+              const ed = SifreliEditor.viewRegistry.get(view);
+              if (!ed) return false;
+              void ed.copy();
               return true;
             },
           },
           {
             key: "Mod-x",
-            run: () => {
-              if (!this.view.state.selection.ranges.every((r) => r.empty)) {
-                return false;
-              }
-              void this.cut();
+            run: (view) => {
+              const ed = SifreliEditor.viewRegistry.get(view);
+              if (!ed) return false;
+              void ed.cut();
               return true;
             },
           },
@@ -426,49 +498,65 @@ export class SifreliEditor {
           { key: "Mod-Shift-ArrowDown", run: cmMoveLineDown },
           {
             key: "Mod-u",
-            run: () => {
-              this.convertSelection("upper");
+            run: (view) => {
+              const ed = SifreliEditor.viewRegistry.get(view);
+              if (!ed) return false;
+              ed.convertSelection("upper");
               return true;
             },
           },
           {
             key: "Alt-u",
-            run: () => {
-              this.convertSelection("capitalize");
+            run: (view) => {
+              const ed = SifreliEditor.viewRegistry.get(view);
+              if (!ed) return false;
+              ed.convertSelection("capitalize");
               return true;
             },
           },
           {
             key: "Mod-l",
-            run: () => {
-              this.convertSelection("lower");
+            run: (view) => {
+              const ed = SifreliEditor.viewRegistry.get(view);
+              if (!ed) return false;
+              ed.convertSelection("lower");
               return true;
             },
           },
           {
             key: "Mod-k",
-            run: () => {
-              this.convertSelection("invert");
+            run: (view) => {
+              const ed = SifreliEditor.viewRegistry.get(view);
+              if (!ed) return false;
+              ed.convertSelection("invert");
               return true;
             },
           },
           {
             key: "Tab",
-            run: (view) => this.handleTabKey(view),
+            run: (view) => {
+              const ed = SifreliEditor.viewRegistry.get(view);
+              return ed ? ed.handleTabKey(view) : false;
+            },
           },
           {
             key: "Shift-Tab",
-            run: (view) => this.handleShiftTabKey(view),
+            run: (view) => {
+              const ed = SifreliEditor.viewRegistry.get(view);
+              return ed ? ed.handleShiftTabKey(view) : false;
+            },
           },
           ...defaultKeymap,
           ...historyKeymap.filter((b) => b.key !== "Mod-u" && b.key !== "Alt-u"),
         ]),
         EditorView.updateListener.of((update) => {
+          const ed = SifreliEditor.viewRegistry.get(update.view);
+          if (!ed) return;
           if (update.docChanged) {
-            this.callbacks.onDocChanged();
+            ed.callbacks.onDocChanged();
           }
           if (update.docChanged || update.selectionSet) {
-            this.emitCursor(update.state);
+            ed.emitCursor(update.state);
           }
         }),
       ],
@@ -498,6 +586,7 @@ export class SifreliEditor {
           this.showWhitespace ? highlightWhitespace() : []
         ),
         tabSizeComp.reconfigure(EditorState.tabSize.of(this.tabSpacesCount)),
+        overwriteComp.reconfigure(overwriteModeFacet.of(this.overwriteMode)),
       ],
     });
     this.emitCursor(this.view.state);
@@ -673,6 +762,9 @@ export class SifreliEditor {
   public setOverwriteMode(enabled: boolean): void {
     if (this.overwriteMode === enabled) return;
     this.overwriteMode = enabled;
+    this.view.dispatch({
+      effects: overwriteComp.reconfigure(overwriteModeFacet.of(enabled)),
+    });
     this.view.dom.parentElement?.classList.toggle("overwrite-mode", enabled);
     if (enabled) {
       this.updateBlockCursorWidth();
@@ -840,41 +932,87 @@ export class SifreliEditor {
     this.view.focus();
   }
 
-  private async writeClipboardText(text: string): Promise<void> {
+  private async writeClipboardText(text: string): Promise<boolean> {
     try {
       await invoke("cmd_copy_sensitive_text", { text });
-      return;
+      return true;
     } catch {
       // Fallback if Win32 clipboard command is unavailable
     }
     try {
       await navigator.clipboard.writeText(text);
+      return true;
     } catch {
-      document.execCommand("copy");
+      try {
+        return document.execCommand("copy");
+      } catch {
+        return false;
+      }
     }
   }
 
-  public async copy(): Promise<void> {
-    const sel = this.getSelectedText();
-    if (sel) {
-      await this.writeClipboardText(sel);
-    } else {
-      const line = this.view.state.doc.lineAt(this.view.state.selection.main.head);
-      await this.writeClipboardText(`${line.text}\n`);
+  private collectSelectionOrLines(): {
+    text: string;
+    hasSelection: boolean;
+    lineNums: number[];
+  } {
+    const state = this.view.state;
+    const nonEmpty = state.selection.ranges.filter((r) => !r.empty);
+    if (nonEmpty.length > 0) {
+      return {
+        text: nonEmpty.map((r) => state.sliceDoc(r.from, r.to)).join("\n"),
+        hasSelection: true,
+        lineNums: [],
+      };
     }
+    const seen = new Set<number>();
+    const lineNums: number[] = [];
+    for (const r of state.selection.ranges) {
+      const ln = state.doc.lineAt(r.head).number;
+      if (!seen.has(ln)) {
+        seen.add(ln);
+        lineNums.push(ln);
+      }
+    }
+    lineNums.sort((a, b) => a - b);
+    const text =
+      lineNums.map((ln) => state.doc.line(ln).text).join("\n") + "\n";
+    return { text, hasSelection: false, lineNums };
+  }
+
+  public async copy(): Promise<void> {
+    const { text } = this.collectSelectionOrLines();
+    await this.writeClipboardText(text);
     this.view.focus();
   }
 
   public async cut(): Promise<void> {
     if (this.view.state.readOnly) return;
-    const sel = this.getSelectedText();
-    if (sel) {
-      await this.writeClipboardText(sel);
+    const startDoc = this.view.state.doc;
+    const { text, hasSelection, lineNums } = this.collectSelectionOrLines();
+    const copied = await this.writeClipboardText(text);
+    if (!copied || this.view.state.doc !== startDoc || this.view.state.readOnly) {
+      this.view.focus();
+      return;
+    }
+    if (hasSelection) {
       this.view.dispatch(this.view.state.replaceSelection(""));
-    } else {
-      const line = this.view.state.doc.lineAt(this.view.state.selection.main.head);
-      await this.writeClipboardText(`${line.text}\n`);
+    } else if (lineNums.length === 1) {
       cmDeleteLine(this.view);
+    } else if (lineNums.length > 1) {
+      const doc = this.view.state.doc;
+      const lineSet = new Set(lineNums);
+      const changes: ChangeSpec[] = lineNums.map((ln) => {
+        const line = doc.line(ln);
+        if (line.to < doc.length) {
+          return { from: line.from, to: line.to + 1, insert: "" };
+        }
+        if (line.from > 0 && !lineSet.has(ln - 1)) {
+          return { from: line.from - 1, to: line.to, insert: "" };
+        }
+        return { from: line.from, to: line.to, insert: "" };
+      });
+      this.view.dispatch({ changes });
     }
     this.view.focus();
   }

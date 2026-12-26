@@ -157,3 +157,76 @@ export function showConfirmDialog(
     cancelBtn.focus();
   });
 }
+
+export type ExternalChangeChoice = "reload" | "keep" | "cancel";
+
+export function showExternalChangeDialog(
+  fileName: string,
+  hasUnsaved: boolean,
+  fromSave: boolean
+): Promise<ExternalChangeChoice> {
+  return new Promise((resolve) => {
+    const backdrop = document.createElement("div");
+    backdrop.className = "modal-backdrop";
+
+    const modal = document.createElement("div");
+    modal.className = "modal-box";
+    modal.style.width = "460px";
+
+    const warnUnsaved = hasUnsaved
+      ? "\n\nWarning: You have unsaved changes in this tab that will be lost if you reload."
+      : "";
+    const promptText = fromSave
+      ? `'${fileName}' has been modified outside Sifreli Edit.${warnUnsaved}\n\nReload from disk, overwrite the file on disk with your current buffer, or cancel saving?`
+      : `'${fileName}' has been modified outside Sifreli Edit.${warnUnsaved}\n\nDo you want to reload it from disk?`;
+
+    const keepLabel = fromSave ? "Overwrite Disk" : "Keep Current";
+    const cancelBtnHtml = fromSave
+      ? `<button type="button" id="btnExtCancel" class="btn">Cancel</button>`
+      : "";
+
+    modal.innerHTML = `
+      <div class="modal-header">
+        <span class="modal-title">File Changed on Disk</span>
+        <button type="button" class="modal-close" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-prompt" style="white-space: pre-wrap;"></p>
+      </div>
+      <div class="modal-footer">
+        <div class="modal-footer-left"></div>
+        <div class="modal-footer-right">
+          <button type="button" id="btnExtReload" class="btn btn-primary">Reload</button>
+          <button type="button" id="btnExtKeep" class="btn"></button>
+          ${cancelBtnHtml}
+        </div>
+      </div>
+    `;
+    modal.querySelector(".modal-prompt")!.textContent = promptText;
+    const reloadBtn = modal.querySelector<HTMLButtonElement>("#btnExtReload")!;
+    const keepBtn = modal.querySelector<HTMLButtonElement>("#btnExtKeep")!;
+    const cancelBtn = modal.querySelector<HTMLButtonElement>("#btnExtCancel");
+    keepBtn.textContent = keepLabel;
+
+    backdrop.appendChild(modal);
+    document.body.appendChild(backdrop);
+
+    const done = (choice: ExternalChangeChoice) => {
+      window.removeEventListener("keydown", onKey);
+      backdrop.remove();
+      resolve(choice);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        done("cancel");
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    reloadBtn.addEventListener("click", () => done("reload"));
+    keepBtn.addEventListener("click", () => done("keep"));
+    cancelBtn?.addEventListener("click", () => done("cancel"));
+    modal.querySelector(".modal-close")!.addEventListener("click", () => done("cancel"));
+    (cancelBtn ?? keepBtn).focus();
+  });
+}

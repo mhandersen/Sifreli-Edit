@@ -11,8 +11,126 @@ use zeroize::Zeroizing;
 
 use crate::crypto::{self, CryptoError, FileMetadata};
 
-pub const MAX_OPEN_FILE_BYTES: u64 = 50 * 1024 * 1024; // 50 MiB
+pub const MAX_OPEN_FILE_BYTES: u64 = 50 * 1024 * 1024; // 50 MiB plaintext document cap
+/// On-disk size ceiling for `.sifr` JSON envelopes (50 MiB plaintext + AES-GCM tag + Base64 +33% + metadata).
+pub const MAX_OPEN_SIFR_BYTES: u64 = 70 * 1024 * 1024; // 70 MiB
 pub const MAX_SCAN_FILE_BYTES: u64 = 25 * 1024 * 1024; // 25 MiB
+
+pub const ENCODING_UTF8: &str = "utf8";
+pub const ENCODING_UTF8_BOM: &str = "utf8-bom";
+pub const ENCODING_UTF16LE: &str = "utf16le";
+pub const ENCODING_UTF16BE: &str = "utf16be";
+pub const ENCODING_WINDOWS_1252: &str = "windows-1252";
+
+/// Complete Windows-1252 (CP1252) table for bytes `0x80..=0x9F`.
+/// Undefined CP1252 slots (`0x81`, `0x8D`, `0x8F`, `0x90`, `0x9D`) map to their
+/// C1 control code points so decoding and re-encoding is 100% lossless.
+const CP1252_80_9F: [char; 32] = [
+    '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
+    '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+];
+
+/// Decodes raw plaintext file bytes without silent `U+FFFD` replacement corruption.
+/// Detects UTF-8 BOM, UTF-16LE BOM, UTF-16BE BOM, UTF-8, and falls back to lossless Windows-1252.
+pub fn decode_plaintext_bytes(raw: &[u8]) -> (Zeroizing<String>, &'static str) {
+    if let Some(rest) = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        if let Ok(s) = std::str::from_utf8(rest) {
+            return (Zeroizing::new(s.to_string()), ENCODING_UTF8_BOM);
+        }
+    }
+    if let Some(rest) = raw.strip_prefix(&[0xFF, 0xFE]) {
+        if rest.len() % 2 == 0 {
+            let units = rest
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]));
+            let mut out = String::with_capacity(rest.len() / 2);
+            for r in char::decode_utf16(units) {
+                out.push(r.unwrap_or('\u{FFFD}'));
+            }
+            return (Zeroizing::new(out), ENCODING_UTF16LE);
+        }
+    }
+    if let Some(rest) = raw.strip_prefix(&[0xFE, 0xFF]) {
+        if rest.len() % 2 == 0 {
+            let units = rest
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]));
+            let mut out = String::with_capacity(rest.len() / 2);
+            for r in char::decode_utf16(units) {
+                out.push(r.unwrap_or('\u{FFFD}'));
+            }
+            return (Zeroizing::new(out), ENCODING_UTF16BE);
+        }
+    }
+    if let Ok(s) = std::str::from_utf8(raw) {
+        return (Zeroizing::new(s.to_string()), ENCODING_UTF8);
+    }
+
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw {
+        if (0x80..=0x9F).contains(&b) {
+            out.push(CP1252_80_9F[(b - 0x80) as usize]);
+        } else {
+            out.push(b as char);
+        }
+    }
+    (Zeroizing::new(out), ENCODING_WINDOWS_1252)
+}
+
+fn try_encode_windows_1252(content: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(content.len());
+    for ch in content.chars() {
+        let cp = ch as u32;
+        if cp <= 0x7F || (0xA0..=0xFF).contains(&cp) {
+            out.push(cp as u8);
+        } else if let Some(idx) = CP1252_80_9F.iter().position(|&c| c == ch) {
+            out.push(0x80 + idx as u8);
+        } else {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Encodes plaintext content preserving the requested encoding. If a `windows-1252`
+/// document now contains characters outside CP1252 (e.g., emojis), it upgrades
+/// losslessly to UTF-8 rather than silently dropping characters.
+pub fn encode_plaintext_bytes(content: &str, encoding: Option<&str>) -> (Vec<u8>, &'static str) {
+    match encoding.unwrap_or(ENCODING_UTF8) {
+        ENCODING_UTF8_BOM => {
+            let mut out = Vec::with_capacity(3 + content.len());
+            out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+            out.extend_from_slice(content.as_bytes());
+            (out, ENCODING_UTF8_BOM)
+        }
+        ENCODING_UTF16LE => {
+            let mut out = Vec::with_capacity(2 + content.len() * 2);
+            out.extend_from_slice(&[0xFF, 0xFE]);
+            for u in content.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            (out, ENCODING_UTF16LE)
+        }
+        ENCODING_UTF16BE => {
+            let mut out = Vec::with_capacity(2 + content.len() * 2);
+            out.extend_from_slice(&[0xFE, 0xFF]);
+            for u in content.encode_utf16() {
+                out.extend_from_slice(&u.to_be_bytes());
+            }
+            (out, ENCODING_UTF16BE)
+        }
+        ENCODING_WINDOWS_1252 => {
+            if let Some(cp1252) = try_encode_windows_1252(content) {
+                (cp1252, ENCODING_WINDOWS_1252)
+            } else {
+                (content.as_bytes().to_vec(), ENCODING_UTF8)
+            }
+        }
+        _ => (content.as_bytes().to_vec(), ENCODING_UTF8),
+    }
+}
 
 /// Windows executable, script, shortcut, and autorun file extensions that Sifreli Edit
 /// must never write via Save, Backup, Archive, or Unarchive.
@@ -448,6 +566,7 @@ pub struct BackupOptions {
 pub struct SaveFileResponse {
     pub mtime: u64,
     pub backup_error: Option<String>,
+    pub encoding: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -510,6 +629,7 @@ pub enum OpenFileResponse {
         used_master: bool,
         mtime: u64,
         metadata: FileMetadata,
+        encoding: String,
     },
     #[serde(rename = "need_password")]
     NeedPassword {
@@ -609,7 +729,17 @@ pub fn open_file_blocking(
         };
     }
     let path = Path::new(path_str);
-    let raw = match read_file_capped(path, MAX_OPEN_FILE_BYTES) {
+    let ext_is_sifr = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("sifr"))
+        .unwrap_or(false);
+    let read_cap = if ext_is_sifr {
+        MAX_OPEN_SIFR_BYTES
+    } else {
+        MAX_OPEN_FILE_BYTES
+    };
+    let raw = match read_file_capped(path, read_cap) {
         Ok(b) => Zeroizing::new(b),
         Err(e) => {
             return OpenFileResponse::Error {
@@ -620,19 +750,19 @@ pub fn open_file_blocking(
     };
     let mtime = file_mtime_secs(path);
 
-    let is_sifr = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("sifr"))
-        .unwrap_or(false)
-        || crypto::is_sifr_payload(&raw);
+    let is_sifr = ext_is_sifr || crypto::is_sifr_payload(&raw);
 
     if !is_sifr {
-        let content = Zeroizing::new(
-            std::str::from_utf8(&raw)
-                .map(|s| s.to_string())
-                .unwrap_or_else(|_| String::from_utf8_lossy(&raw).into_owned()),
-        );
+        if (raw.len() as u64) > MAX_OPEN_FILE_BYTES {
+            return OpenFileResponse::Error {
+                path: path_str.to_string(),
+                message: format!(
+                    "File exceeds maximum supported size ({} MiB).",
+                    MAX_OPEN_FILE_BYTES / (1024 * 1024)
+                ),
+            };
+        }
+        let (content, encoding) = decode_plaintext_bytes(&raw);
         return OpenFileResponse::Ok {
             path: path_str.to_string(),
             content,
@@ -640,20 +770,33 @@ pub fn open_file_blocking(
             used_master: false,
             mtime,
             metadata: FileMetadata::default(),
+            encoding: encoding.to_string(),
         };
     }
 
     // 1. Explicit password supplied by user prompt
     if let Some(pw) = explicit_password {
         return match crypto::decrypt_file(&raw, pw) {
-            Ok((content, metadata)) => OpenFileResponse::Ok {
-                path: path_str.to_string(),
-                content,
-                is_encrypted: true,
-                used_master: false,
-                mtime,
-                metadata,
-            },
+            Ok((content, metadata)) => {
+                if (content.len() as u64) > MAX_OPEN_FILE_BYTES {
+                    return OpenFileResponse::Error {
+                        path: path_str.to_string(),
+                        message: format!(
+                            "Document exceeds maximum supported size ({} MiB).",
+                            MAX_OPEN_FILE_BYTES / (1024 * 1024)
+                        ),
+                    };
+                }
+                OpenFileResponse::Ok {
+                    path: path_str.to_string(),
+                    content,
+                    is_encrypted: true,
+                    used_master: false,
+                    mtime,
+                    metadata,
+                    encoding: ENCODING_UTF8.to_string(),
+                }
+            }
             Err(CryptoError::WrongPassword) => OpenFileResponse::WrongPassword {
                 path: path_str.to_string(),
             },
@@ -669,14 +812,26 @@ pub fn open_file_blocking(
     // 2. If Master Password is unlocked, always try it first silently
     if let Some(mpw) = master_password {
         return match crypto::decrypt_file(&raw, mpw) {
-            Ok((content, metadata)) => OpenFileResponse::Ok {
-                path: path_str.to_string(),
-                content,
-                is_encrypted: true,
-                used_master: true,
-                mtime,
-                metadata,
-            },
+            Ok((content, metadata)) => {
+                if (content.len() as u64) > MAX_OPEN_FILE_BYTES {
+                    return OpenFileResponse::Error {
+                        path: path_str.to_string(),
+                        message: format!(
+                            "Document exceeds maximum supported size ({} MiB).",
+                            MAX_OPEN_FILE_BYTES / (1024 * 1024)
+                        ),
+                    };
+                }
+                OpenFileResponse::Ok {
+                    path: path_str.to_string(),
+                    content,
+                    is_encrypted: true,
+                    used_master: true,
+                    mtime,
+                    metadata,
+                    encoding: ENCODING_UTF8.to_string(),
+                }
+            }
             Err(CryptoError::WrongPassword) => OpenFileResponse::NeedPassword {
                 path: path_str.to_string(),
                 master_failed: true,
@@ -761,17 +916,60 @@ pub fn save_file_blocking(
     metadata: Option<&FileMetadata>,
     kdf_preset: Option<&str>,
 ) -> Result<SaveFileResponse, String> {
+    save_file_blocking_with_encoding(
+        path_str,
+        content,
+        encrypted,
+        password,
+        backup,
+        metadata,
+        kdf_preset,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn save_file_blocking_with_encoding(
+    path_str: &str,
+    content: &str,
+    encrypted: bool,
+    password: Option<&str>,
+    backup: Option<&BackupOptions>,
+    metadata: Option<&FileMetadata>,
+    kdf_preset: Option<&str>,
+    encoding: Option<&str>,
+) -> Result<SaveFileResponse, String> {
     validate_user_save_target(path_str)?;
+    if (content.len() as u64) > MAX_OPEN_FILE_BYTES {
+        return Err(format!(
+            "Document exceeds maximum supported size ({} MiB).",
+            MAX_OPEN_FILE_BYTES / (1024 * 1024)
+        ));
+    }
     let path = Path::new(path_str);
-    let bytes: Vec<u8> = if encrypted {
+    let (bytes, final_encoding): (Vec<u8>, &'static str) = if encrypted {
         let pw = password
             .filter(|p| !p.is_empty())
             .ok_or_else(|| "Missing or empty encryption password.".to_string())?;
         let kdf = crypto::kdf_params_for_preset(kdf_preset);
-        crypto::encrypt_file_with_params(content, metadata, pw, kdf)
-            .map_err(|e| e.to_string())?
+        let enc = crypto::encrypt_file_with_params(content, metadata, pw, kdf)
+            .map_err(|e| e.to_string())?;
+        if (enc.len() as u64) > MAX_OPEN_SIFR_BYTES {
+            return Err(format!(
+                "Encrypted document exceeds maximum supported file size ({} MiB).",
+                MAX_OPEN_SIFR_BYTES / (1024 * 1024)
+            ));
+        }
+        (enc, ENCODING_UTF8)
     } else {
-        content.as_bytes().to_vec()
+        let (plain_bytes, enc_name) = encode_plaintext_bytes(content, encoding);
+        if (plain_bytes.len() as u64) > MAX_OPEN_FILE_BYTES {
+            return Err(format!(
+                "Encoded document exceeds maximum supported size ({} MiB).",
+                MAX_OPEN_FILE_BYTES / (1024 * 1024)
+            ));
+        }
+        (plain_bytes, enc_name)
     };
     atomic_write(path, &bytes)?;
     let mtime = file_mtime_secs(path);
@@ -792,6 +990,7 @@ pub fn save_file_blocking(
     Ok(SaveFileResponse {
         mtime,
         backup_error,
+        encoding: final_encoding.to_string(),
     })
 }
 
@@ -807,8 +1006,41 @@ pub fn archive_file_blocking(
     overwrite: bool,
     kdf_preset: Option<&str>,
 ) -> Result<ArchiveFileResponse, String> {
+    archive_file_blocking_with_encoding(
+        source_path_str,
+        content,
+        encrypted,
+        password,
+        metadata,
+        archive_folder,
+        move_file,
+        overwrite,
+        kdf_preset,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn archive_file_blocking_with_encoding(
+    source_path_str: &str,
+    content: &str,
+    encrypted: bool,
+    password: Option<&str>,
+    metadata: &FileMetadata,
+    archive_folder: &str,
+    move_file: bool,
+    overwrite: bool,
+    kdf_preset: Option<&str>,
+    encoding: Option<&str>,
+) -> Result<ArchiveFileResponse, String> {
     if !is_safe_restore_path(source_path_str) {
         return Err("Refusing to archive an unsafe or remote (UNC) source path.".to_string());
+    }
+    if (content.len() as u64) > MAX_OPEN_FILE_BYTES {
+        return Err(format!(
+            "Document exceeds maximum supported size ({} MiB).",
+            MAX_OPEN_FILE_BYTES / (1024 * 1024)
+        ));
     }
     let folder_trimmed = archive_folder.trim();
     if folder_trimmed.is_empty() {
@@ -862,10 +1094,24 @@ pub fn archive_file_blocking(
             .filter(|p| !p.is_empty())
             .ok_or_else(|| "Missing or empty encryption password.".to_string())?;
         let kdf = crypto::kdf_params_for_preset(kdf_preset);
-        crypto::encrypt_file_with_params(content, Some(&archived_meta), pw, kdf)
-            .map_err(|e| e.to_string())?
+        let enc = crypto::encrypt_file_with_params(content, Some(&archived_meta), pw, kdf)
+            .map_err(|e| e.to_string())?;
+        if (enc.len() as u64) > MAX_OPEN_SIFR_BYTES {
+            return Err(format!(
+                "Encrypted document exceeds maximum supported file size ({} MiB).",
+                MAX_OPEN_SIFR_BYTES / (1024 * 1024)
+            ));
+        }
+        enc
     } else {
-        content.as_bytes().to_vec()
+        let (plain_bytes, _) = encode_plaintext_bytes(content, encoding);
+        if (plain_bytes.len() as u64) > MAX_OPEN_FILE_BYTES {
+            return Err(format!(
+                "Encoded document exceeds maximum supported size ({} MiB).",
+                MAX_OPEN_FILE_BYTES / (1024 * 1024)
+            ));
+        }
+        plain_bytes
     };
 
     atomic_write(&dest_path, &bytes)
@@ -919,9 +1165,6 @@ pub fn list_archived_files_blocking(
             continue;
         }
         let size = sym_meta.len();
-        if size > MAX_SCAN_FILE_BYTES {
-            continue;
-        }
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -930,6 +1173,11 @@ pub fn list_archived_files_blocking(
         if ext != "sifr" && ext != "txt" {
             continue;
         }
+        let read_cap = if ext == "sifr" {
+            MAX_OPEN_SIFR_BYTES
+        } else {
+            MAX_OPEN_FILE_BYTES
+        };
 
         let mtime = file_mtime_secs(&path);
         let file_name = path
@@ -939,7 +1187,23 @@ pub fn list_archived_files_blocking(
             .to_string();
         let path_str = path.to_string_lossy().into_owned();
 
-        let Ok(raw) = read_file_capped(&path, MAX_SCAN_FILE_BYTES) else {
+        if size > read_cap {
+            entries.push(ArchivedFileEntry {
+                path: path_str,
+                file_name,
+                author: String::new(),
+                archived_at: mtime,
+                mtime,
+                size,
+                original_path: None,
+                tags: Vec::new(),
+                is_encrypted: ext == "sifr",
+                locked: ext == "sifr",
+            });
+            continue;
+        }
+
+        let Ok(raw) = read_file_capped(&path, read_cap) else {
             continue;
         };
         let is_sifr = ext == "sifr" || crypto::is_sifr_payload(&raw);
@@ -1016,17 +1280,22 @@ pub fn unarchive_file_blocking(
         return Err("Refusing to unarchive an unsafe or remote (UNC) path.".to_string());
     }
     let archive_path = Path::new(archive_path_str);
-    let raw = Zeroizing::new(
-        read_file_capped(archive_path, MAX_OPEN_FILE_BYTES)
-            .map_err(|e| format!("Could not read archived file: {e}"))?,
-    );
-
-    let is_sifr = archive_path
+    let ext_is_sifr = archive_path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("sifr"))
-        .unwrap_or(false)
-        || crypto::is_sifr_payload(&raw);
+        .unwrap_or(false);
+    let read_cap = if ext_is_sifr {
+        MAX_OPEN_SIFR_BYTES
+    } else {
+        MAX_OPEN_FILE_BYTES
+    };
+    let raw = Zeroizing::new(
+        read_file_capped(archive_path, read_cap)
+            .map_err(|e| format!("Could not read archived file: {e}"))?,
+    );
+
+    let is_sifr = ext_is_sifr || crypto::is_sifr_payload(&raw);
 
     let orig_kdf = if is_sifr {
         crypto::extract_kdf_params(&raw).unwrap_or_default()
@@ -1067,11 +1336,16 @@ pub fn unarchive_file_blocking(
             });
         }
     } else {
-        let c = std::str::from_utf8(&raw)
-            .map(|s| Zeroizing::new(s.to_string()))
-            .unwrap_or_else(|_| Zeroizing::new(String::from_utf8_lossy(&raw).into_owned()));
-        (c, FileMetadata::default(), None)
+        // Plaintext files are restored byte-for-byte below to preserve their original encoding
+        (Zeroizing::new(String::new()), FileMetadata::default(), None)
     };
+
+    if is_sifr && (content.len() as u64) > MAX_OPEN_FILE_BYTES {
+        return Err(format!(
+            "Document exceeds maximum supported size ({} MiB).",
+            MAX_OPEN_FILE_BYTES / (1024 * 1024)
+        ));
+    }
 
     if require_archived_metadata && (!is_sifr || !metadata.archived) {
         return Err(
@@ -1151,7 +1425,7 @@ pub fn unarchive_file_blocking(
         crypto::encrypt_file_with_params(&content, Some(&metadata), pw, orig_kdf)
             .map_err(|e| e.to_string())?
     } else {
-        content.as_bytes().to_vec()
+        raw.to_vec()
     };
 
     atomic_write(target_path, &bytes)
@@ -1663,5 +1937,118 @@ mod tests {
         .is_err());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn plaintext_encoding_round_trip_preserves_bom_utf16_and_win1252() {
+        let dir = env::temp_dir().join("sifreli_tauri_encoding_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. UTF-8 BOM stripped on open, preserved on save
+        let bom_path = dir.join("utf8_bom.txt");
+        let mut bom_raw = vec![0xEF, 0xBB, 0xBF];
+        bom_raw.extend_from_slice("Hello æøå\r\n".as_bytes());
+        fs::write(&bom_path, &bom_raw).unwrap();
+        match open_file_blocking(bom_path.to_str().unwrap(), None, None) {
+            OpenFileResponse::Ok {
+                content, encoding, ..
+            } => {
+                assert_eq!(encoding, ENCODING_UTF8_BOM);
+                assert_eq!(content.as_str(), "Hello æøå\r\n");
+                let save_res = save_file_blocking_with_encoding(
+                    bom_path.to_str().unwrap(),
+                    &content,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&encoding),
+                )
+                .unwrap();
+                assert_eq!(save_res.encoding, ENCODING_UTF8_BOM);
+                assert_eq!(fs::read(&bom_path).unwrap(), bom_raw);
+            }
+            other => panic!("Expected Ok for UTF-8 BOM, got {other:?}"),
+        }
+
+        // 2. UTF-16LE BOM decoded cleanly and preserved byte-for-byte on save & unarchive
+        let u16le_path = dir.join("ps_utf16le.txt");
+        let mut u16le_raw = vec![0xFFu8, 0xFEu8];
+        for u in "Secret runbook — æøå\r\nLine 2".encode_utf16() {
+            u16le_raw.extend_from_slice(&u.to_le_bytes());
+        }
+        fs::write(&u16le_path, &u16le_raw).unwrap();
+        match open_file_blocking(u16le_path.to_str().unwrap(), None, None) {
+            OpenFileResponse::Ok {
+                content, encoding, ..
+            } => {
+                assert_eq!(encoding, ENCODING_UTF16LE);
+                assert_eq!(content.as_str(), "Secret runbook — æøå\r\nLine 2");
+                let save_res = save_file_blocking_with_encoding(
+                    u16le_path.to_str().unwrap(),
+                    &content,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&encoding),
+                )
+                .unwrap();
+                assert_eq!(save_res.encoding, ENCODING_UTF16LE);
+                assert_eq!(fs::read(&u16le_path).unwrap(), u16le_raw);
+            }
+            other => panic!("Expected Ok for UTF-16LE, got {other:?}"),
+        }
+
+        // 3. Windows-1252 decoded losslessly, preserved on save, and upgraded cleanly to UTF-8 if emoji added
+        let cp1252_path = dir.join("ansi_1252.txt");
+        let cp1252_raw: Vec<u8> = vec![
+            b'P', b'r', b'i', b'c', b'e', b':', b' ', b'5', b'0', 0x80, b' ', 0x97, b' ', b'c',
+            b'a', b'f', 0xE9, b' ', 0xE6, 0xF8, 0xE5, b'\r', b'\n',
+        ];
+        fs::write(&cp1252_path, &cp1252_raw).unwrap();
+        match open_file_blocking(cp1252_path.to_str().unwrap(), None, None) {
+            OpenFileResponse::Ok {
+                content, encoding, ..
+            } => {
+                assert_eq!(encoding, ENCODING_WINDOWS_1252);
+                assert_eq!(content.as_str(), "Price: 50€ — café æøå\r\n");
+
+                let save_same = save_file_blocking_with_encoding(
+                    cp1252_path.to_str().unwrap(),
+                    &content,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&encoding),
+                )
+                .unwrap();
+                assert_eq!(save_same.encoding, ENCODING_WINDOWS_1252);
+                assert_eq!(fs::read(&cp1252_path).unwrap(), cp1252_raw);
+
+                let with_emoji = format!("{}🔒", content.as_str());
+                let save_up = save_file_blocking_with_encoding(
+                    cp1252_path.to_str().unwrap(),
+                    &with_emoji,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&encoding),
+                )
+                .unwrap();
+                assert_eq!(save_up.encoding, ENCODING_UTF8);
+                assert_eq!(fs::read_to_string(&cp1252_path).unwrap(), with_emoji);
+            }
+            other => panic!("Expected Ok for Windows-1252, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
