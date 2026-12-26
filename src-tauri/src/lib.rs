@@ -398,11 +398,15 @@ fn cmd_export_settings(
     if !is_file_approved(&state, &path) {
         return Err("Export destination must be chosen via the Save dialog.".to_string());
     }
-    // Never export Master Password verifier, DPAPI blob, or machine-local file history
+    // Never export Master Password verifier, DPAPI blob, machine-local folders, or file history
     export_settings.master_password_verifier = None;
     export_settings.master_password_verifier_dpapi = None;
     export_settings.master_password_enabled = false;
     export_settings.auto_encrypt_with_master = false;
+    export_settings.backup_on_save = false;
+    export_settings.backup_folder.clear();
+    export_settings.archive_folder.clear();
+    export_settings.working_folder.clear();
     export_settings.recent_files.clear();
     export_settings.last_open_files.clear();
     export_settings.last_active_file = None;
@@ -455,28 +459,11 @@ fn cmd_import_settings(path: String, state: State<'_, AppState>) -> Result<AppSe
                 && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
         })
         .collect();
-    if !imported.backup_folder.trim().is_empty()
-        && !file_ops::is_safe_local_dir(&imported.backup_folder)
-    {
-        imported.backup_folder.clear();
-        imported.backup_on_save = false;
-    } else if !imported.backup_folder.trim().is_empty() {
-        approve_dir_path(&state, &imported.backup_folder);
-    }
-    if !imported.archive_folder.trim().is_empty()
-        && !file_ops::is_safe_local_dir(&imported.archive_folder)
-    {
-        imported.archive_folder.clear();
-    } else if !imported.archive_folder.trim().is_empty() {
-        approve_dir_path(&state, &imported.archive_folder);
-    }
-    if !imported.working_folder.trim().is_empty()
-        && !file_ops::is_safe_local_dir(&imported.working_folder)
-    {
-        imported.working_folder.clear();
-    } else if !imported.working_folder.trim().is_empty() {
-        approve_dir_path(&state, &imported.working_folder);
-    }
+    // Never import or auto-approve machine-local folder paths from untrusted JSON
+    imported.backup_on_save = false;
+    imported.backup_folder.clear();
+    imported.archive_folder.clear();
+    imported.working_folder.clear();
     Ok(imported)
 }
 
@@ -498,7 +485,17 @@ fn cmd_filter_existing_files(
     ensure_unlocked(&state)?;
     Ok(paths
         .into_iter()
-        .filter(|p| file_ops::is_safe_restore_path(p) && Path::new(p).is_file())
+        .take(256)
+        .filter(|p| {
+            if !is_file_approved(&state, p) {
+                return false;
+            }
+            let path = Path::new(p.trim());
+            file_ops::reject_ancestor_symlinks(path).is_ok()
+                && std::fs::symlink_metadata(path)
+                    .map(|m| !m.file_type().is_symlink() && m.is_file())
+                    .unwrap_or(false)
+        })
         .collect())
 }
 
@@ -856,13 +853,22 @@ async fn cmd_pick_save_file(
     state: State<'_, AppState>,
 ) -> Result<Option<String>, String> {
     ensure_unlocked(&state)?;
-    let force_sifr = enforce_sifr.unwrap_or(false);
+    let is_json_export = filters.iter().any(|f| {
+        f.extensions
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case("json"))
+    });
+    let force_sifr = enforce_sifr.unwrap_or(false)
+        || (!is_json_export && settings::load_settings().enforce_encryption);
     let chosen: Option<PathBuf> = tauri::async_runtime::spawn_blocking(move || {
         let mut builder = app.dialog().file().set_title(&title);
         if let Some(def) = default_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let p = Path::new(def);
             if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
-                if file_ops::is_safe_local_dir(&parent.to_string_lossy()) && parent.is_dir() {
+                if file_ops::is_safe_local_dir(&parent.to_string_lossy())
+                    && file_ops::reject_ancestor_symlinks(parent).is_ok()
+                    && parent.is_dir()
+                {
                     builder = builder.set_directory(parent);
                 }
             }
@@ -904,8 +910,12 @@ async fn cmd_pick_folder(
     let chosen: Option<PathBuf> = tauri::async_runtime::spawn_blocking(move || {
         let mut builder = app.dialog().file().set_title(&title);
         if let Some(def) = default_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if file_ops::is_safe_local_dir(def) && Path::new(def).is_dir() {
-                builder = builder.set_directory(Path::new(def));
+            let def_path = Path::new(def);
+            if file_ops::is_safe_local_dir(def)
+                && file_ops::reject_ancestor_symlinks(def_path).is_ok()
+                && def_path.is_dir()
+            {
+                builder = builder.set_directory(def_path);
             }
         }
         builder
@@ -1013,13 +1023,44 @@ async fn cmd_save_file(
     use_master: bool,
     use_session_password: bool,
     metadata: Option<FileMetadata>,
-    kdf_preset: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<SaveFileResponse, String> {
     ensure_unlocked(&state)?;
     if !is_file_approved(&state, &path) {
         return Err("Refusing to save to an unapproved file path. Use Save / Save As...".to_string());
     }
+
+    // Enforce encryption policy, KDF strength, and backup settings strictly from on-disk settings
+    let disk_cfg = settings::load_settings();
+    if disk_cfg.enforce_encryption {
+        if !encrypted {
+            return Err(
+                "Encryption is enforced in Settings → Files; refusing to write plaintext."
+                    .to_string(),
+            );
+        }
+        let is_sifr_ext = Path::new(path.trim())
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("sifr"));
+        if !is_sifr_ext {
+            return Err(
+                "Encryption is enforced in Settings → Files; file must use the '.sifr' extension."
+                    .to_string(),
+            );
+        }
+    }
+    let kdf_preset = Some(disk_cfg.kdf_preset.clone());
+    let backup = if disk_cfg.backup_on_save {
+        Some(BackupOptions {
+            enabled: true,
+            folder: disk_cfg.backup_folder,
+            suffix: disk_cfg.backup_filename_suffix,
+        })
+    } else {
+        None
+    };
+
     let _kdf_guard = state.kdf_gate.lock().await;
     let content = Zeroizing::new(content);
     let resolved_pw: Option<Zeroizing<String>> = if !encrypted {
@@ -1046,18 +1087,6 @@ async fn cmd_save_file(
     if encrypted && resolved_pw.is_none() {
         return Err("Missing encryption password.".to_string());
     }
-
-    // Resolve backup configuration strictly from on-disk settings (never trust frontend backup paths)
-    let disk_cfg = settings::load_settings();
-    let backup = if disk_cfg.backup_on_save {
-        Some(BackupOptions {
-            enabled: true,
-            folder: disk_cfg.backup_folder,
-            suffix: disk_cfg.backup_filename_suffix,
-        })
-    } else {
-        None
-    };
 
     let pw_for_store = resolved_pw.clone();
     let saved_path = path.clone();
@@ -1106,7 +1135,6 @@ async fn cmd_archive_file(
     archive_folder: String,
     move_file: bool,
     overwrite: bool,
-    kdf_preset: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<ArchiveFileResponse, String> {
     ensure_unlocked(&state)?;
@@ -1119,12 +1147,20 @@ async fn cmd_archive_file(
     if !owns_source {
         return Err("Source file does not match the active open tab.".to_string());
     }
-    let configured_archive = settings::load_settings().archive_folder;
+    let disk_cfg = settings::load_settings();
+    let configured_archive = disk_cfg.archive_folder;
     if configured_archive.trim().is_empty()
         || !file_ops::same_local_path(&configured_archive, &archive_folder)
     {
         return Err("Archive folder does not match configured Settings → Files.".to_string());
     }
+    if disk_cfg.enforce_encryption && !encrypted {
+        return Err(
+            "Encryption is enforced in Settings → Files; refusing to archive plaintext."
+                .to_string(),
+        );
+    }
+    let kdf_preset = Some(disk_cfg.kdf_preset);
 
     let content = Zeroizing::new(content);
     let resolved_pw: Option<Zeroizing<String>> = if !encrypted {
@@ -1343,7 +1379,7 @@ fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn cmd_copy_sensitive_text(
+async fn cmd_copy_sensitive_text(
     text: String,
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
@@ -1353,62 +1389,63 @@ fn cmd_copy_sensitive_text(
 
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::System::DataExchange::{
-            CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW,
-        };
-        const CF_UNICODETEXT: u32 = 13;
+        let hwnd_raw = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+        tauri::async_runtime::spawn_blocking(move || {
+            use windows_sys::Win32::Foundation::HWND;
+            use windows_sys::Win32::System::DataExchange::{
+                CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW,
+            };
+            const CF_UNICODETEXT: u32 = 13;
 
-        let hwnd = window
-            .hwnd()
-            .map(|h| h.0 as HWND)
-            .unwrap_or(std::ptr::null_mut());
+            let hwnd = hwnd_raw as HWND;
+            let mut wide: Zeroizing<Vec<u16>> = Zeroizing::new(secret.encode_utf16().collect());
+            wide.push(0);
+            let text_bytes = unsafe {
+                std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2)
+            };
 
-        let mut wide: Zeroizing<Vec<u16>> = Zeroizing::new(secret.encode_utf16().collect());
-        wide.push(0);
-        let text_bytes = unsafe {
-            std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2)
-        };
-
-        let mut opened = false;
-        for _ in 0..5 {
-            if unsafe { OpenClipboard(hwnd) } != 0 {
-                opened = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        }
-        if !opened {
-            return Err("Could not open Windows clipboard.".to_string());
-        }
-
-        let res = (|| -> Result<(), String> {
-            if unsafe { EmptyClipboard() } == 0 {
-                return Err("Could not empty Windows clipboard.".to_string());
-            }
-            set_clipboard_bytes(CF_UNICODETEXT, text_bytes)?;
-
-            // Exclude copied passwords/notes from Windows 10/11 Clipboard History (Win+V)
-            // and Cloud Clipboard sync.
-            let zero_dword = 0u32.to_ne_bytes();
-            for fmt_name in [
-                "ExcludeClipboardContentFromMonitorProcessing\0",
-                "CanIncludeInClipboardHistory\0",
-                "CanUploadToCloudClipboard\0",
-            ] {
-                let name_w: Vec<u16> = fmt_name.encode_utf16().collect();
-                let fmt_id = unsafe { RegisterClipboardFormatW(name_w.as_ptr()) };
-                if fmt_id != 0 {
-                    let _ = set_clipboard_bytes(fmt_id, &zero_dword);
+            let mut opened = false;
+            for _ in 0..5 {
+                if unsafe { OpenClipboard(hwnd) } != 0 {
+                    opened = true;
+                    break;
                 }
+                std::thread::sleep(Duration::from_millis(15));
             }
-            Ok(())
-        })();
+            if !opened {
+                return Err("Could not open Windows clipboard.".to_string());
+            }
 
-        unsafe {
-            let _ = CloseClipboard();
-        }
-        res
+            let res = (|| -> Result<(), String> {
+                if unsafe { EmptyClipboard() } == 0 {
+                    return Err("Could not empty Windows clipboard.".to_string());
+                }
+                set_clipboard_bytes(CF_UNICODETEXT, text_bytes)?;
+
+                // Exclude copied passwords/notes from Windows 10/11 Clipboard History (Win+V)
+                // and Cloud Clipboard sync.
+                let zero_dword = 0u32.to_ne_bytes();
+                for fmt_name in [
+                    "ExcludeClipboardContentFromMonitorProcessing\0",
+                    "CanIncludeInClipboardHistory\0",
+                    "CanUploadToCloudClipboard\0",
+                ] {
+                    let name_w: Vec<u16> = fmt_name.encode_utf16().collect();
+                    let fmt_id = unsafe { RegisterClipboardFormatW(name_w.as_ptr()) };
+                    if fmt_id != 0 {
+                        let _ = set_clipboard_bytes(fmt_id, &zero_dword);
+                    }
+                }
+                Ok(())
+            })();
+
+            unsafe {
+                let _ = CloseClipboard();
+            }
+            res
+        })
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
     }
 
     #[cfg(not(windows))]

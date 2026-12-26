@@ -139,7 +139,7 @@ export function showSettingsDialog(
               <button type="button" class="btn st-export">Export Settings...</button>
               <button type="button" class="btn st-import">Import Settings...</button>
             </div>
-            <div class="muted-line st-transfer-msg">Export editor settings to a JSON file (Master Password hash/salt are never exported).</div>
+            <div class="muted-line st-transfer-msg">Export editor settings to a JSON file (Master Password and local folder paths are never exported).</div>
           </div>
         `;
         const langSel = contentEl.querySelector(".st-lang") as HTMLSelectElement;
@@ -193,10 +193,14 @@ export function showSettingsDialog(
             const imported = await invoke<AppSettings>("cmd_import_settings", {
               path: src,
             });
-            // Preserve this computer's local Master Password configuration
+            // Preserve this computer's local Master Password and local folder paths
             const localMasterEnabled = draft.master_password_enabled;
             const localMasterVerifier = draft.master_password_verifier;
             const localAutoMaster = draft.auto_encrypt_with_master;
+            const localWorkingFolder = draft.working_folder;
+            const localBackupOnSave = draft.backup_on_save;
+            const localBackupFolder = draft.backup_folder;
+            const localArchiveFolder = draft.archive_folder;
 
             for (const key of Object.keys(draft)) {
               delete draft[key];
@@ -205,6 +209,10 @@ export function showSettingsDialog(
             draft.master_password_enabled = localMasterEnabled;
             draft.master_password_verifier = localMasterVerifier;
             draft.auto_encrypt_with_master = localAutoMaster;
+            draft.working_folder = localWorkingFolder;
+            draft.backup_on_save = localBackupOnSave;
+            draft.backup_folder = localBackupFolder;
+            draft.archive_folder = localArchiveFolder;
 
             if (!draft.color_overrides || typeof draft.color_overrides !== "object") {
               draft.color_overrides = {};
@@ -212,7 +220,7 @@ export function showSettingsDialog(
             renderPage();
             const msgEl = contentEl.querySelector(".st-transfer-msg") as HTMLDivElement | null;
             if (msgEl) {
-              msgEl.textContent = `Settings imported from ${src} (local Master Password unchanged). Click OK to apply and save.`;
+              msgEl.textContent = `Settings imported from ${src} (local Master Password and folder paths unchanged). Click OK to apply and save.`;
             }
           } catch (err) {
             await showMessageDialog("Import Settings", String(err));

@@ -416,6 +416,10 @@ pub fn is_direct_child_of_local_dir(file_path_str: &str, dir_str: &str) -> bool 
         return false;
     }
     let file_path = Path::new(file_path_str.trim());
+    let dir_path = Path::new(dir_str.trim());
+    if reject_ancestor_symlinks(file_path).is_err() || reject_ancestor_symlinks(dir_path).is_err() {
+        return false;
+    }
     let Ok(sym_meta) = fs::symlink_metadata(file_path) else {
         return false;
     };
@@ -425,7 +429,7 @@ pub fn is_direct_child_of_local_dir(file_path_str: &str, dir_str: &str) -> bool 
     let Some(parent) = file_path.parent() else {
         return false;
     };
-    let Ok(canon_dir) = ensure_canonical_local_dir(Path::new(dir_str.trim())) else {
+    let Ok(canon_dir) = ensure_canonical_local_dir(dir_path) else {
         return false;
     };
     let Ok(canon_parent) = ensure_canonical_local_dir(parent) else {
@@ -504,7 +508,7 @@ pub enum OpenFileResponse {
     #[serde(rename = "ok")]
     Ok {
         path: String,
-        content: String,
+        content: Zeroizing<String>,
         is_encrypted: bool,
         used_master: bool,
         mtime: u64,
@@ -538,6 +542,7 @@ fn atomic_write_impl(path: &Path, bytes: &[u8], allow_settings_file: bool) -> Re
     if !allow_settings_file && resolves_to_settings_file(path) {
         return Err("Refusing to overwrite Sifreli Edit's settings.json.".to_string());
     }
+    reject_ancestor_symlinks(path)?;
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(format!(
@@ -587,7 +592,7 @@ fn atomic_write_impl(path: &Path, bytes: &[u8], allow_settings_file: bool) -> Re
 }
 
 pub fn file_mtime_secs(path: &Path) -> u64 {
-    fs::metadata(path)
+    fs::symlink_metadata(path)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
@@ -626,9 +631,11 @@ pub fn open_file_blocking(
         || crypto::is_sifr_payload(&raw);
 
     if !is_sifr {
-        let content = std::str::from_utf8(&raw)
-            .map(|s| s.to_string())
-            .unwrap_or_else(|_| String::from_utf8_lossy(&raw).into_owned());
+        let content = Zeroizing::new(
+            std::str::from_utf8(&raw)
+                .map(|s| s.to_string())
+                .unwrap_or_else(|_| String::from_utf8_lossy(&raw).into_owned()),
+        );
         return OpenFileResponse::Ok {
             path: path_str.to_string(),
             content,
@@ -644,7 +651,7 @@ pub fn open_file_blocking(
         return match crypto::decrypt_file(&raw, pw) {
             Ok((content, metadata)) => OpenFileResponse::Ok {
                 path: path_str.to_string(),
-                content: (*content).clone(),
+                content,
                 is_encrypted: true,
                 used_master: false,
                 mtime,
@@ -667,7 +674,7 @@ pub fn open_file_blocking(
         return match crypto::decrypt_file(&raw, mpw) {
             Ok((content, metadata)) => OpenFileResponse::Ok {
                 path: path_str.to_string(),
-                content: (*content).clone(),
+                content,
                 is_encrypted: true,
                 used_master: true,
                 mtime,
@@ -727,6 +734,7 @@ fn write_backup_file(
         return Err("Backup folder must be a valid local directory (UNC/remote paths are blocked).".to_string());
     }
     let dest_dir = Path::new(folder);
+    reject_ancestor_symlinks(dest_dir)?;
     fs::create_dir_all(dest_dir)
         .map_err(|e| format!("Could not access backup folder '{folder}': {e}"))?;
     let canon_dir = ensure_canonical_local_dir(dest_dir)?;
@@ -819,6 +827,7 @@ pub fn archive_file_blocking(
         .ok_or_else(|| "Could not determine filename to archive.".to_string())?;
 
     let dest_dir = Path::new(folder_trimmed);
+    reject_ancestor_symlinks(dest_dir)?;
     fs::create_dir_all(dest_dir)
         .map_err(|e| format!("Could not access archive folder '{folder_trimmed}': {e}"))?;
     let canon_dir = ensure_canonical_local_dir(dest_dir)?;
@@ -1108,6 +1117,7 @@ pub fn unarchive_file_blocking(
     if same_local_path(archive_path_str, &target_str) {
         return Err("Restore destination cannot be the same file as the archived copy.".to_string());
     }
+    reject_ancestor_symlinks(target_path)?;
     if target_path.exists() && !overwrite {
         let existing_mtime = file_mtime_secs(target_path);
         return Ok(UnarchiveFileResponse::Exists {
@@ -1123,6 +1133,7 @@ pub fn unarchive_file_blocking(
 
     if let Some(parent) = target_path.parent() {
         if !parent.as_os_str().is_empty() {
+            reject_ancestor_symlinks(parent)?;
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Could not create target folder '{}': {e}", parent.display()))?;
             let _ = ensure_canonical_local_dir(parent)?;
@@ -1192,7 +1203,7 @@ mod tests {
                 used_master,
                 ..
             } => {
-                assert_eq!(content, "Hello plain text");
+                assert_eq!(content.as_str(), "Hello plain text");
                 assert!(!is_encrypted);
                 assert!(!used_master);
             }
@@ -1219,7 +1230,7 @@ mod tests {
                 used_master,
                 ..
             } => {
-                assert_eq!(content, "Top secret æøå");
+                assert_eq!(content.as_str(), "Top secret æøå");
                 assert!(is_encrypted);
                 assert!(used_master);
             }
@@ -1244,7 +1255,7 @@ mod tests {
                 used_master,
                 ..
             } => {
-                assert_eq!(content, "Top secret æøå");
+                assert_eq!(content.as_str(), "Top secret æøå");
                 assert!(is_encrypted);
                 assert!(!used_master);
             }
@@ -1293,7 +1304,7 @@ mod tests {
                 ..
             } => {
                 assert!(is_encrypted);
-                assert_eq!(content, "Version 1");
+                assert_eq!(content.as_str(), "Version 1");
             }
             other => panic!("Expected decrypted backup v1, got {other:?}"),
         }
@@ -1311,7 +1322,7 @@ mod tests {
         .unwrap();
         assert!(r2.backup_error.is_none());
         match open_file_blocking(expected_bk.to_str().unwrap(), Some("pw123"), None) {
-            OpenFileResponse::Ok { content, .. } => assert_eq!(content, "Version 2"),
+            OpenFileResponse::Ok { content, .. } => assert_eq!(content.as_str(), "Version 2"),
             other => panic!("Expected decrypted backup v2, got {other:?}"),
         }
 
@@ -1493,7 +1504,7 @@ mod tests {
             OpenFileResponse::Ok {
                 content, metadata, ..
             } => {
-                assert_eq!(content, "Updated text");
+                assert_eq!(content.as_str(), "Updated text");
                 assert_eq!(metadata.author, "Michael Holm Andersen");
                 assert!(!metadata.archived);
                 assert!(metadata.original_path.is_none());

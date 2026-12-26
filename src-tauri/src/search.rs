@@ -115,6 +115,7 @@ pub fn search_folder_blocking(
         return Err("Search folder must be a valid local directory (UNC/remote paths are blocked).".to_string());
     }
     let root = Path::new(folder);
+    file_ops::reject_ancestor_symlinks(root)?;
     if !root.is_dir() {
         return Err(format!("Folder does not exist: {folder}"));
     }

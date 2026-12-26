@@ -1794,7 +1794,6 @@ class SifreliApp {
         useMaster,
         useSessionPassword,
         metadata: saveMeta,
-        kdfPreset: this.settings.kdf_preset || "standard",
       });
       tab.filePath = targetPath;
       tab.isEncrypted = saveEncrypted;
@@ -2939,7 +2938,6 @@ class SifreliApp {
         useMaster: dlg.useMaster,
         useSessionPassword: false,
         metadata: saveMeta,
-        kdfPreset: this.settings.kdf_preset || "standard",
       });
       tab.usedMasterPassword = dlg.useMaster;
       tab.isModified = false;
@@ -3569,7 +3567,6 @@ class SifreliApp {
         archiveFolder,
         moveFile,
         overwrite,
-        kdfPreset: this.settings.kdf_preset || "standard",
       });
 
     try {
