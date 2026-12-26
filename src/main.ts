@@ -108,6 +108,7 @@ class SifreliApp {
   private statusDocEl = document.getElementById("statusDoc")!;
   private statusMasterEl = document.getElementById("statusMaster")!;
   private statusCursorEl = document.getElementById("statusCursor")!;
+  private statusInsModeEl = document.getElementById("statusInsMode") as HTMLButtonElement;
   private lockOverlayEl = document.getElementById("lockOverlay")!;
 
   async init(): Promise<void> {
@@ -131,8 +132,17 @@ class SifreliApp {
           this.statusCursorEl.textContent = `Ln ${line}, Col ${col}  |  ${chars} chars`;
           this.updateRulerAndIndicator();
         },
+        onOverwriteChanged: (overwrite) => {
+          this.statusInsModeEl.textContent = overwrite ? "OVR" : "INS";
+          this.statusInsModeEl.classList.toggle("is-ovr", overwrite);
+        },
       }
     );
+
+    this.statusInsModeEl.addEventListener("click", () => {
+      this.editor.toggleOverwriteMode();
+      this.editor.focus();
+    });
 
     this.editor.setBlockCursor(Boolean(this.settings.block_cursor));
 
@@ -571,7 +581,7 @@ class SifreliApp {
     addSep();
     addItem("Find...", "Ctrl+F", () => this.showFindDialog(false));
     addItem("Replace...", "Ctrl+H", () => this.showFindDialog(true), readOnly);
-    addItem("Toggle Marker", "F9", () => this.editor.toggleMarker());
+    addItem("Toggle Marker", "Ctrl+F2", () => this.editor.toggleMarker());
     addSep();
     addItem(
       "Generate Password...",
@@ -879,14 +889,18 @@ class SifreliApp {
     tab.usedMasterPassword = resp.used_master;
     tab.isModified = false;
     tab.mtime = resp.mtime;
-    tab.wordWrap = false;
     tab.metadata = resp.metadata ?? emptyFileMetadata();
+    tab.wordWrap = Boolean(tab.metadata.word_wrap);
     const archivedReadOnly = this.isArchivedTab(tab);
-    tab.editorState = this.editor.createState(resp.content, archivedReadOnly, false);
+    tab.editorState = this.editor.createState(
+      resp.content,
+      archivedReadOnly,
+      tab.wordWrap
+    );
 
     this.activeTabId = tab.id;
     this.suppressingDirty = true;
-    this.editor.setState(tab.editorState, archivedReadOnly, false);
+    this.editor.setState(tab.editorState, archivedReadOnly, tab.wordWrap);
     this.suppressingDirty = false;
     this.renderTabs();
     this.updateWindowTitle();
@@ -1012,8 +1026,12 @@ class SifreliApp {
             author: tab.metadata.author,
             description: tab.metadata.description,
             tags: [...tab.metadata.tags],
+            word_wrap: Boolean(tab.wordWrap),
           }
-        : tab.metadata;
+        : {
+            ...tab.metadata,
+            word_wrap: Boolean(tab.wordWrap),
+          };
 
     try {
       const saveRes = await invoke<SaveFileResponse>("cmd_save_file", {
@@ -1367,7 +1385,7 @@ class SifreliApp {
 
       addSep();
       addItem("Save & Exit", "", () => void this.saveAndExit());
-      addItem("Exit", "Ctrl+Q", () => void this.requestAppExit());
+      addItem("Exit", "Alt+F4", () => void this.requestAppExit());
     };
 
     const openFileMenu = () => {
@@ -1517,6 +1535,13 @@ class SifreliApp {
         );
         addMenuItem(
           sub,
+          "Delete Current Line",
+          "Alt+D",
+          () => this.editor.deleteCurrentLine(),
+          readOnly
+        );
+        addMenuItem(
+          sub,
           "Move Up Current Line",
           "Ctrl+Shift+Up",
           () => this.editor.moveLineUp(),
@@ -1541,7 +1566,7 @@ class SifreliApp {
         addMenuItem(sub, "Invert Case", "Ctrl+K", () =>
           this.editor.convertSelection("invert")
         );
-        addMenuItem(sub, "Capitalize", "Ctrl+Shift+U", () =>
+        addMenuItem(sub, "Capitalize", "Alt+U", () =>
           this.editor.convertSelection("capitalize")
         );
       });
@@ -1639,22 +1664,22 @@ class SifreliApp {
       );
       addMenuSep(drop);
       addSubMenu(drop, "Markers", (sub) => {
-        addMenuItem(sub, "Toggle Marker", "F9", () =>
+        addMenuItem(sub, "Toggle Marker", "Ctrl+F2", () =>
           this.editor.toggleMarker()
         );
-        addMenuItem(sub, "Clear All Markers", "Ctrl+Shift+F9", () =>
+        addMenuItem(sub, "Clear All Markers", "Ctrl+Shift+F2", () =>
           this.editor.clearAllMarkers()
         );
         addMenuItem(sub, "Invert Markers", "", () =>
           this.editor.invertMarkers()
         );
         addMenuSep(sub);
-        addMenuItem(sub, "Next Marker", "F4", () => this.nextMarker());
-        addMenuItem(sub, "Previous Marker", "Shift+F4", () =>
+        addMenuItem(sub, "Next Marker", "F2", () => this.nextMarker());
+        addMenuItem(sub, "Previous Marker", "Shift+F2", () =>
           this.previousMarker()
         );
         addMenuSep(sub);
-        addMenuItem(sub, "Marker List...", "Ctrl+Shift+F11", () =>
+        addMenuItem(sub, "Marker List...", "Alt+F2", () =>
           void this.showMarkerList()
         );
       });
@@ -2240,9 +2265,15 @@ class SifreliApp {
     const tab = this.activeTab();
     if (!tab) return;
     tab.wordWrap = !tab.wordWrap;
+    tab.metadata.word_wrap = tab.wordWrap;
     this.editor.setWordWrap(tab.wordWrap);
     this.toolbar?.setWordWrapActive(tab.wordWrap);
     this.updateRulerAndIndicator();
+    if (tab.isEncrypted && !this.isArchivedTab(tab) && !tab.isModified) {
+      tab.isModified = true;
+      this.renderTabs();
+      this.updateWindowTitle();
+    }
   }
 
   private async selectFontPreset(idx: number): Promise<void> {
@@ -2451,7 +2482,10 @@ class SifreliApp {
         password: explicitPassword,
         useMaster,
         useSessionPassword,
-        metadata: tab.metadata,
+        metadata: {
+          ...tab.metadata,
+          word_wrap: Boolean(tab.wordWrap),
+        },
         archiveFolder,
         moveFile,
         overwrite,
@@ -2785,10 +2819,37 @@ class SifreliApp {
       if (e.defaultPrevented || this.lockScreen?.isLocked()) return;
       const key = e.key.toLowerCase();
 
+      // Insert key toggles Insert / Overwrite mode when not inside a modal or text input
+      if (e.key === "Insert" && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+        const target = e.target as HTMLElement | null;
+        if (
+          !document.querySelector(".modal-backdrop") &&
+          !target?.closest("input, textarea, select")
+        ) {
+          e.preventDefault();
+          this.editor.toggleOverwriteMode();
+        }
+        return;
+      }
+
       // Function keys (with or without modifiers)
       if (e.key === "F1" && !e.ctrlKey && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         void openUrl("https://sifreliedit.com/manual/");
+        return;
+      }
+      if (e.key === "F2") {
+        e.preventDefault();
+        if (e.ctrlKey && e.shiftKey && !e.altKey) {
+          this.editor.clearAllMarkers();
+        } else if (e.ctrlKey && !e.shiftKey && !e.altKey) {
+          this.editor.toggleMarker();
+        } else if (e.altKey && !e.ctrlKey && !e.shiftKey) {
+          void this.showMarkerList();
+        } else if (!e.ctrlKey && !e.altKey) {
+          if (e.shiftKey) this.previousMarker();
+          else this.nextMarker();
+        }
         return;
       }
       if (e.key === "F3") {
@@ -2802,32 +2863,26 @@ class SifreliApp {
         }
         return;
       }
-      if (e.key === "F4" && !e.ctrlKey && !e.altKey) {
-        e.preventDefault();
-        if (e.shiftKey) this.previousMarker();
-        else this.nextMarker();
-        return;
-      }
-      if (e.key === "F9") {
-        e.preventDefault();
-        if (e.ctrlKey && e.shiftKey) {
-          this.editor.clearAllMarkers();
-        } else if (!e.ctrlKey && !e.shiftKey && !e.altKey) {
-          this.editor.toggleMarker();
-        }
-        return;
-      }
-      if (e.key === "F11" && e.ctrlKey && e.shiftKey && !e.altKey) {
-        e.preventDefault();
-        void this.showMarkerList();
-        return;
-      }
 
-      // Alt+Z Word Wrap toggle (per tab)
-      if (e.altKey && !e.ctrlKey && !e.shiftKey && key === "z") {
-        e.preventDefault();
-        this.toggleWordWrap();
-        return;
+      // Alt-only shortcuts
+      if (e.altKey && !e.ctrlKey && !e.shiftKey) {
+        if (key === "z") {
+          e.preventDefault();
+          this.toggleWordWrap();
+          return;
+        }
+        if (key === "u") {
+          e.preventDefault();
+          this.editor.convertSelection("capitalize");
+          return;
+        }
+        if (key === "d") {
+          e.preventDefault();
+          if (!document.querySelector(".modal-backdrop")) {
+            this.editor.deleteCurrentLine();
+          }
+          return;
+        }
       }
 
       // Alt+Shift View shortcuts
@@ -2879,9 +2934,6 @@ class SifreliApp {
         if (!document.querySelector(".modal-backdrop")) {
           void this.openGeneratePassword();
         }
-      } else if (key === "q" && !e.shiftKey && !e.altKey) {
-        e.preventDefault();
-        void this.requestAppExit();
       } else if (key === "f" && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         this.showFindDialog(false);
@@ -2897,9 +2949,6 @@ class SifreliApp {
       } else if (key === "u" && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         this.editor.convertSelection("upper");
-      } else if (key === "u" && e.shiftKey && !e.altKey) {
-        e.preventDefault();
-        this.editor.convertSelection("capitalize");
       } else if (key === "l" && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         this.editor.convertSelection("lower");

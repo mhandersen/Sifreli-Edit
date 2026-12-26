@@ -1,6 +1,7 @@
 import {
   copyLineDown as cmCopyLineDown,
   defaultKeymap,
+  deleteLine as cmDeleteLine,
   history,
   historyKeymap,
   indentWithTab,
@@ -37,6 +38,7 @@ import {
 export interface EditorCallbacks {
   onDocChanged: () => void;
   onCursorChanged: (line: number, col: number, chars: number) => void;
+  onOverwriteChanged?: (overwrite: boolean) => void;
 }
 
 export interface SearchOptions {
@@ -67,7 +69,7 @@ class MarkerDot extends GutterMarker {
   toDOM(): HTMLElement {
     const dot = document.createElement("span");
     dot.className = "cm-marker-dot";
-    dot.title = "Marker (F9)";
+    dot.title = "Marker (Ctrl+F2)";
     return dot;
   }
 }
@@ -256,6 +258,7 @@ export class SifreliEditor {
   private showCursorIndicator: boolean;
   private fontFamily: string;
   private fontSizePt: number;
+  private overwriteMode = false;
 
   constructor(
     container: HTMLElement,
@@ -321,8 +324,65 @@ export class SifreliEditor {
         this.fontComp.of(this.fontExtension()),
         this.readOnlyComp.of(EditorState.readOnly.of(readOnly)),
         this.wordWrapComp.of(wordWrap ? EditorView.lineWrapping : []),
+        EditorState.transactionFilter.of((tr) => {
+          if (
+            !this.overwriteMode ||
+            !tr.docChanged ||
+            !tr.isUserEvent("input.type") ||
+            tr.isUserEvent("input.type.compose") ||
+            tr.startState.readOnly
+          ) {
+            return tr;
+          }
+          const specs: ChangeSpec[] = [];
+          let modified = false;
+          tr.changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
+            if (fromA === toA && inserted.lines === 1 && inserted.length > 0) {
+              const line = tr.startState.doc.lineAt(fromA);
+              const overwriteLen = Math.min(inserted.length, line.to - fromA);
+              if (overwriteLen > 0) {
+                specs.push({
+                  from: fromA,
+                  to: fromA + overwriteLen,
+                  insert: inserted,
+                });
+                modified = true;
+                return;
+              }
+            }
+            specs.push({ from: fromA, to: toA, insert: inserted });
+          });
+          if (!modified) return tr;
+          const changes = tr.startState.changes(specs);
+          const cursorAfter = new Map<number, number>();
+          changes.iterChanges((fromA, _toA, _fromB, toB) => {
+            cursorAfter.set(fromA, toB);
+          });
+          const ranges = tr.startState.selection.ranges.map((r) =>
+            EditorSelection.cursor(
+              cursorAfter.get(r.head) ?? changes.mapPos(r.head, 1)
+            )
+          );
+          return {
+            changes,
+            selection: EditorSelection.create(
+              ranges,
+              tr.startState.selection.mainIndex
+            ),
+            userEvent: "input.type",
+            scrollIntoView: tr.scrollIntoView,
+          };
+        }),
         keymap.of([
+          {
+            key: "Insert",
+            run: () => {
+              this.toggleOverwriteMode();
+              return true;
+            },
+          },
           { key: "Mod-d", run: cmCopyLineDown },
+          { key: "Alt-d", run: cmDeleteLine },
           { key: "Mod-Shift-ArrowUp", run: cmMoveLineUp },
           { key: "Mod-Shift-ArrowDown", run: cmMoveLineDown },
           {
@@ -333,7 +393,7 @@ export class SifreliEditor {
             },
           },
           {
-            key: "Mod-Shift-u",
+            key: "Alt-u",
             run: () => {
               this.convertSelection("capitalize");
               return true;
@@ -355,7 +415,7 @@ export class SifreliEditor {
           },
           indentWithTab,
           ...defaultKeymap,
-          ...historyKeymap.filter((b) => b.key !== "Mod-u"),
+          ...historyKeymap.filter((b) => b.key !== "Mod-u" && b.key !== "Alt-u"),
         ]),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
@@ -455,6 +515,24 @@ export class SifreliEditor {
     }
   }
 
+  public isOverwriteMode(): boolean {
+    return this.overwriteMode;
+  }
+
+  public setOverwriteMode(enabled: boolean): void {
+    if (this.overwriteMode === enabled) return;
+    this.overwriteMode = enabled;
+    this.view.dom.parentElement?.classList.toggle("overwrite-mode", enabled);
+    if (enabled) {
+      this.updateBlockCursorWidth();
+    }
+    this.callbacks.onOverwriteChanged?.(enabled);
+  }
+
+  public toggleOverwriteMode(): void {
+    this.setOverwriteMode(!this.overwriteMode);
+  }
+
   public updateBlockCursorWidth(): void {
     const cw = this.view.defaultCharacterWidth;
     if (cw > 2) {
@@ -508,6 +586,12 @@ export class SifreliEditor {
   public duplicateCurrentLine(): void {
     if (this.view.state.readOnly) return;
     cmCopyLineDown(this.view);
+    this.view.focus();
+  }
+
+  public deleteCurrentLine(): void {
+    if (this.view.state.readOnly) return;
+    cmDeleteLine(this.view);
     this.view.focus();
   }
 

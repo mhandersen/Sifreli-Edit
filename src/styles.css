@@ -468,6 +468,30 @@ body,
   opacity: 0.45;
 }
 
+.status-mode-btn {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 8.3pt;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  min-width: 30px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.status-mode-btn:hover {
+  background: var(--surface-alt);
+  color: var(--text);
+}
+
+.status-mode-btn.is-ovr {
+  color: var(--accent);
+  font-weight: 700;
+}
+
 /* ============================================================================
    Toast Notification
    ============================================================================ */
@@ -1102,6 +1126,18 @@ input[type="number"]:focus {
   border-left: none !important;
   width: var(--block-cursor-w, 0.62em);
   background: var(--block-cursor-bg, rgba(20, 184, 166, 0.85));
+}
+
+.editor-host.overwrite-mode:not(.block-cursor) .cm-cursor,
+.editor-host.overwrite-mode:not(.block-cursor) .cm-dropCursor {
+  border-left: none !important;
+  width: var(--block-cursor-w, 0.62em);
+  border-bottom: 2.5px solid var(--editor-fg);
+  background: color-mix(in srgb, var(--editor-fg) 22%, transparent);
+}
+
+.editor-host.block-cursor.overwrite-mode .cm-cursor {
+  border-bottom: 2.5px solid var(--editor-fg);
 }
 
 .editor-host .cm-cursor-secondary {

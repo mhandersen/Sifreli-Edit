@@ -114,6 +114,8 @@ pub struct FileMetadata {
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
+    pub word_wrap: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub archived: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<u64>,
@@ -130,6 +132,7 @@ impl FileMetadata {
         self.author.trim().is_empty()
             && self.description.trim().is_empty()
             && self.tags.iter().all(|t| t.trim().is_empty())
+            && !self.word_wrap
             && !self.archived
             && self.archived_at.is_none()
             && self.original_path.is_none()
@@ -682,6 +685,7 @@ mod tests {
             author: "Michael Holm Andersen".into(),
             description: "Server credentials and recovery notes".into(),
             tags: vec!["work".into(), "servers".into(), "2026".into()],
+            word_wrap: true,
             archived: true,
             archived_at: Some(1_735_000_000),
             original_path: Some(r"C:\Work\creds.sifr".into()),
@@ -803,6 +807,7 @@ mod tests {
             author: "MHA".into(),
             description: "Archived secret".into(),
             tags: vec!["top".into()],
+            word_wrap: false,
             archived: true,
             archived_at: Some(1_735_000_000),
             original_path: Some(r"C:\Work\a.sifr".into()),

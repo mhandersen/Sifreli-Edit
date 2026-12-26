@@ -121,6 +121,7 @@ export function showFileInfoDialog(
 
     const accept = () => {
       finish({
+        ...opts.metadata,
         author: authorEl.value.trim(),
         description: descEl.value.trim(),
         tags: parseTags(tagsEl.value),

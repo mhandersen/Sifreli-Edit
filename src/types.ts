@@ -78,6 +78,7 @@ export interface FileMetadata {
   author: string;
   description: string;
   tags: string[];
+  word_wrap?: boolean;
   archived?: boolean;
   archived_at?: number | null;
   original_path?: string | null;
