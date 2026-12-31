@@ -1,1 +1,0 @@
-{"default":{"identifier":"default","description":"Default capabilities for Sifreli Edit (zero network permissions)","local":true,"windows":["main"],"permissions":["core:event:allow-listen","core:event:allow-unlisten","core:window:allow-set-title"]}}
